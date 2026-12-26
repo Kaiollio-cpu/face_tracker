@@ -26,6 +26,7 @@ from mediapipe.tasks.python import vision as mp_vision
 
 from launcher import resolve_asset_path, show_launcher
 from sounds import play_sound, set_sounds_enabled
+from tongue_tracker import TongueState, detect_tongue
 from updater import launch_gui_updater, start_update_check_async
 from version import APP_VERSION
 from vrc_osc import VRChatOSCSender
@@ -89,6 +90,7 @@ COLOR_EYE_POINT = (0, 255, 0)         # Verde
 COLOR_EYE_CONTOUR = (0, 210, 0)       # Verde suave
 COLOR_PUPIL_POINT = (255, 240, 60)    # Ciano vibrante para pupila
 COLOR_IRIS_RING = (220, 190, 40)      # Ciano suave para anel da íris
+COLOR_TONGUE_POINT = (220, 80, 255)   # Magenta vibrante para língua
 COLOR_MOUTH_POINT = (0, 0, 255)       # Vermelho
 COLOR_MOUTH_CONTOUR = (0, 0, 210)     # Vermelho suave
 COLOR_TEXT = (255, 255, 255)          # Branco
@@ -795,6 +797,11 @@ def run_app(
                     left_eye_count = len(left_eye_pts)
                     mouth_count = len(mouth_pts)
 
+                    mouth_mar = compute_mouth_aspect_ratio(face_lms, frame_w, frame_h)
+                    tongue_state = detect_tongue(
+                        frame, face_lms, frame_w, frame_h, mouth_mar=mouth_mar, mirrored=mirror
+                    )
+
                     if osc_enabled and result.face_blendshapes:
                         right_ear = compute_eye_aspect_ratio(
                             face_lms, 33, 133, 159, 145, 158, 153, frame_w, frame_h
@@ -808,7 +815,6 @@ def run_app(
                         left_pupil_gaze = compute_eye_gaze_from_pupil(
                             face_lms, 362, 263, LEFT_PUPIL_INDEX, frame_w, frame_h, mirrored=mirror
                         )
-                        mouth_mar = compute_mouth_aspect_ratio(face_lms, frame_w, frame_h)
                         osc_sender.send_blendshapes(
                             result.face_blendshapes[0],
                             mirrored=mirror,
@@ -817,6 +823,7 @@ def run_app(
                             mouth_mar=mouth_mar,
                             left_gaze=left_pupil_gaze,
                             right_gaze=right_pupil_gaze,
+                            tongue=tongue_state,
                         )
 
                     if show_contours:
@@ -864,6 +871,12 @@ def run_app(
                                 px, py = pupil_pt[0]
                                 cv2.circle(frame, (px, py), point_radius + 2, COLOR_IRIS_RING, 1, cv2.LINE_AA)
                                 cv2.circle(frame, (px, py), point_radius, COLOR_PUPIL_POINT, -1, cv2.LINE_AA)
+
+                        # Desenha indicador da língua quando detectada para fora
+                        if tongue_state.out >= 0.20 and tongue_state.tip_px is not None:
+                            tx, ty = tongue_state.tip_px
+                            cv2.circle(frame, (tx, ty), point_radius + 4, COLOR_TONGUE_POINT, 1, cv2.LINE_AA)
+                            cv2.circle(frame, (tx, ty), point_radius + 1, COLOR_TONGUE_POINT, -1, cv2.LINE_AA)
 
             # Cálculo de FPS real em tempo real
             frame_end = time.perf_counter()

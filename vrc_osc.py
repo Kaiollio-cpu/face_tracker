@@ -283,6 +283,7 @@ class VRChatOSCSender:
         mouth_mar: Optional[float] = None,
         left_gaze: Optional[Tuple[float, float]] = None,
         right_gaze: Optional[Tuple[float, float]] = None,
+        tongue: Optional[object] = None,
     ) -> Dict[str, float]:
         g = lambda k: self._get(scores, k)
 
@@ -376,14 +377,26 @@ class VRChatOSCSender:
         nose_sneer_avg = _clamp((l_nose_sneer + r_nose_sneer) * 0.5)
         smile_frown_left = _clamp(_remap(l_smile, 0.05, 0.70) - _remap(l_frown, 0.05, 0.65), -1.0, 1.0)
         smile_frown_right = _clamp(_remap(r_smile, 0.05, 0.70) - _remap(r_frown, 0.05, 0.65), -1.0, 1.0)
+        smile_frown_avg = _clamp((smile_frown_left + smile_frown_right) * 0.5, -1.0, 1.0)
         brow_expr_left = _clamp(((brow_inner_up + l_brow_out_up) * 0.5) - l_brow_down, -1.0, 1.0)
         brow_expr_right = _clamp(((brow_inner_up + r_brow_out_up) * 0.5) - r_brow_down, -1.0, 1.0)
+
+        # Língua (TongueOut, TongueX, TongueY, TongueRoll + direções individuais)
+        t_out = _clamp(float(getattr(tongue, "out", 0.0))) if tongue is not None else 0.0
+        t_x = _clamp(float(getattr(tongue, "x", 0.0)), -1.0, 1.0) if tongue is not None else 0.0
+        t_y = _clamp(float(getattr(tongue, "y", 0.0)), -1.0, 1.0) if tongue is not None else 0.0
+        t_roll = _clamp(float(getattr(tongue, "roll", 0.0))) if tongue is not None else 0.0
+
+        eyelid_avg = _clamp((l_eyelid + r_eyelid) * 0.5)
+        eye_open_avg = _clamp(1.0 - ((l_closed + r_closed) * 0.5))
 
         return {
             "EyeClosedLeft": l_closed,
             "EyeClosedRight": r_closed,
             "EyeLidLeft": l_eyelid,
             "EyeLidRight": r_eyelid,
+            "EyeLid": eyelid_avg,
+            "EyeOpen": eye_open_avg,
             "EyeWideLeft": _clamp(l_wide),
             "EyeWideRight": _clamp(r_wide),
             "EyeSquintLeft": _clamp(l_squint),
@@ -408,6 +421,9 @@ class VRChatOSCSender:
             "MouthX": _clamp(mouth_right - mouth_left, -1.0, 1.0),
             "SmileFrownLeft": smile_frown_left,
             "SmileFrownRight": smile_frown_right,
+            "SmileSadLeft": smile_frown_left,
+            "SmileSadRight": smile_frown_right,
+            "SmileSad": smile_frown_avg,
             "MouthSmileLeft": _clamp(l_smile),
             "MouthSmileRight": _clamp(r_smile),
             "MouthFrownLeft": _clamp(l_frown),
@@ -441,6 +457,15 @@ class VRChatOSCSender:
             "NoseSneer": nose_sneer_avg,
             "NoseSneerLeft": _clamp(l_nose_sneer),
             "NoseSneerRight": _clamp(r_nose_sneer),
+            # Língua (VRCFT v2 / Unified Expressions - Float e Binário 1/2/4/8/Negative)
+            "TongueOut": t_out,
+            "TongueX": t_x,
+            "TongueY": t_y,
+            "TongueRoll": t_roll,
+            "TongueUp": _clamp(t_y, 0.0, 1.0),
+            "TongueDown": _clamp(-t_y, 0.0, 1.0),
+            "TongueRight": _clamp(t_x, 0.0, 1.0),
+            "TongueLeft": _clamp(-t_x, 0.0, 1.0),
         }
 
     @staticmethod
@@ -495,6 +520,7 @@ class VRChatOSCSender:
         mouth_mar: Optional[float] = None,
         left_gaze: Optional[Tuple[float, float]] = None,
         right_gaze: Optional[Tuple[float, float]] = None,
+        tongue: Optional[object] = None,
     ) -> int:
         """
         Envia todas as expressões faciais em um único OSC Bundle atômico (instantâneo, zero lag),
@@ -511,6 +537,7 @@ class VRChatOSCSender:
             mouth_mar=mouth_mar,
             left_gaze=left_gaze,
             right_gaze=right_gaze,
+            tongue=tongue,
         )
 
         with self._lock:

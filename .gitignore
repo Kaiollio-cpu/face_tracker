@@ -4,6 +4,7 @@ __pycache__/
 build/
 dist/
 *.spec
+*.exe
 captures/*.png
 captures/*.jpg
 models/*.tmp
