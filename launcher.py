@@ -80,6 +80,7 @@ def list_camera_options(max_indices: int = 5) -> List[Tuple[str, Optional[int]]]
 def show_launcher(
     initial_mirror: bool = True,
     initial_osc: bool = True,
+    stop_event: Optional["threading.Event"] = None,
 ) -> Optional[LaunchConfig]:
     """
     Exibe o menu minimalista de seleção de câmera e botão Iniciar.
@@ -307,6 +308,15 @@ def show_launcher(
 
     root.bind("<Return>", lambda _e: _on_start())
     root.bind("<Escape>", lambda _e: root.destroy())
+
+    if stop_event is not None:
+        def _poll_stop() -> None:
+            if stop_event.is_set():
+                root.destroy()
+            else:
+                root.after(150, _poll_stop)
+        root.after(150, _poll_stop)
+
     root.mainloop()
 
     return result[0]

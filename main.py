@@ -24,7 +24,7 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
 from launcher import show_launcher
-from updater import launch_updater_script, start_update_check_async
+from updater import launch_gui_updater, start_update_check_async
 from version import APP_VERSION
 from vrc_osc import VRChatOSCSender
 
@@ -556,17 +556,18 @@ def run_app(
     osc_port: int = 9000,
     check_updates: bool = True,
     initial_mirror: bool = True,
+    external_stop_event: threading.Event | None = None,
 ) -> int:
     ensure_directories()
 
-    update_stop_event = threading.Event()
-    pending_update_bat: List[Path] = []
+    update_stop_event = external_stop_event or threading.Event()
+    pending_update_script: List[Path] = []
 
-    def _on_update_restart(bat_path: Path) -> None:
-        pending_update_bat.append(bat_path)
+    def _on_update_restart(ps1_path: Path) -> None:
+        pending_update_script.append(ps1_path)
         update_stop_event.set()
 
-    if check_updates and validate_seconds is None:
+    if check_updates and validate_seconds is None and external_stop_event is None:
         start_update_check_async(BASE_DIR, _on_update_restart)
 
     try:
@@ -801,9 +802,12 @@ def run_app(
         if not headless:
             cv2.destroyAllWindows()
 
-    if pending_update_bat:
-        print("[UPDATER] Aplicando atualização em segundo plano...")
-        launch_updater_script(pending_update_bat[0])
+    if pending_update_script:
+        print("[UPDATER] Abrindo interface de atualização...")
+        launch_gui_updater(pending_update_script[0])
+        return 42
+
+    if external_stop_event is not None and external_stop_event.is_set():
         return 42
 
     print("[INFO] Recursos liberados com sucesso. Até logo!")
@@ -880,15 +884,28 @@ def main() -> int:
             check_updates=not args.no_update_check,
         )
 
-    # Fluxo padrão com menu minimalista de seleção de câmera
-    check_updates_once = not args.no_update_check
+    # Fluxo padrão com menu minimalista de seleção de câmera + verificação de update já no menu
+    app_stop_event = threading.Event()
+    pending_updater_script: List[Path] = []
+
+    def _on_global_update_restart(ps1_path: Path) -> None:
+        pending_updater_script.append(ps1_path)
+        app_stop_event.set()
+
+    if not args.no_update_check:
+        start_update_check_async(BASE_DIR, _on_global_update_restart)
+
     last_mirror = True
     last_osc = not args.no_osc
 
-    while True:
-        cfg = show_launcher(initial_mirror=last_mirror, initial_osc=last_osc)
-        if cfg is None:
-            return 0
+    while not app_stop_event.is_set():
+        cfg = show_launcher(
+            initial_mirror=last_mirror,
+            initial_osc=last_osc,
+            stop_event=app_stop_event,
+        )
+        if cfg is None or app_stop_event.is_set():
+            break
 
         last_mirror = cfg.mirror
         last_osc = cfg.osc_enabled
@@ -901,16 +918,20 @@ def main() -> int:
             osc_enabled=cfg.osc_enabled,
             osc_ip=args.osc_ip,
             osc_port=args.osc_port,
-            check_updates=check_updates_once,
+            check_updates=False,
             initial_mirror=cfg.mirror,
+            external_stop_event=app_stop_event,
         )
-        check_updates_once = False
-        if exit_code == 42:
-            # Encerra imediatamente para o updater.bat substituir os arquivos portáteis
-            return 0
+        if exit_code == 42 or app_stop_event.is_set():
+            break
         if exit_code != 0:
             # Permite ao usuário escolher outra câmera no menu se a selecionada falhar
             continue
+
+    if pending_updater_script:
+        launch_gui_updater(pending_updater_script[0])
+
+    return 0
 
 
 if __name__ == "__main__":
