@@ -1,10 +1,10 @@
-## FaceTracker v1.0.5 — Correção de Inicialização do Menu
+## FaceTracker v1.0.6 — Rastreamento de Pupilas e Olhar Independente por Olho
 
-### O que foi corrigido
+### Novidades desta atualização
 
-- **Corrigido erro `TclError: expected integer but got "8.5"` ao abrir o aplicativo:**
-  - Todos os tamanhos de fonte do menu inicial (`launcher.py`) foram convertidos para inteiros compatíveis com o Tkinter do Windows/Python 3.11+.
-- Inclui todas as melhorias anteriores:
-  - Menu minimalista com logo animada, switches modernos, ícone próprio e sons leves.
-  - Trocas instantâneas entre o menu e a câmera (cache de câmera e reutilização do MediaPipe).
-  - Atualizador gráfico com barra de progresso real (`WebClient.DownloadFileAsync`) e remoção automática de arquivos antigos (`robocopy /MIR`) preservando `captures/`.
+- **Pontos de pupila e íris visíveis na câmera:**
+  - Adicionados os landmarks oficiais de **pupila (`468`, `473`)** e **íris (`469–472`, `474–477`)** do MediaPipe desenhados em ciano dentro de cada olho.
+- **Rastreamento independente da posição de cada pupila para o VRChat:**
+  - Cálculo geométrico direto do olhar (`compute_eye_gaze_from_pupil`) para o olho esquerdo e o olho direito **separadamente**, combinado com os blendshapes do MediaPipe (70% pupila física + 30% blendshapes).
+  - Envio independente por olho para o VRChat via **VRCFT v2** (`EyeLeftX`, `EyeLeftY`, `EyeRightX`, `EyeRightY`, `EyeLidLeft`, `EyeLidRight` com `FT/EyeSync = False`) e via **Eye Tracking OSC nativo** (`/tracking/eye/LeftRightPitchYaw`).
+- **Compensação automática de espelhamento:** olhar para esquerda, direita, cima ou baixo acompanha fielmente a direção no avatar tanto com espelhamento ligado quanto desligado.

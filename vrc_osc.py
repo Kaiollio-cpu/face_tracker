@@ -204,6 +204,8 @@ class VRChatOSCSender:
         left_ear: Optional[float] = None,
         right_ear: Optional[float] = None,
         mouth_mar: Optional[float] = None,
+        left_gaze: Optional[Tuple[float, float]] = None,
+        right_gaze: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, float]:
         g = lambda k: self._get(scores, k)
 
@@ -233,6 +235,7 @@ class VRChatOSCSender:
             l_nose_sneer, r_nose_sneer = g("noseSneerRight"), g("noseSneerLeft")
             # No frame espelhado, o olho esquerdo real do usuário está nos índices RIGHT_EYE
             l_ear_real, r_ear_real = right_ear, left_ear
+            l_gaze_real, r_gaze_real = right_gaze, left_gaze
         else:
             l_blink_raw, r_blink_raw = g("eyeBlinkLeft"), g("eyeBlinkRight")
             l_wide, r_wide = g("eyeWideLeft"), g("eyeWideRight")
@@ -258,6 +261,7 @@ class VRChatOSCSender:
             l_cheek_squint, r_cheek_squint = g("cheekSquintLeft"), g("cheekSquintRight")
             l_nose_sneer, r_nose_sneer = g("noseSneerLeft"), g("noseSneerRight")
             l_ear_real, r_ear_real = left_ear, right_ear
+            l_gaze_real, r_gaze_real = left_gaze, right_gaze
 
         # Fechamento calibrado 1:1 (0.0 aberto -> 1.0 fechado)
         l_closed = self._calibrate_eye_closure(l_blink_raw, l_ear_real)
@@ -267,11 +271,23 @@ class VRChatOSCSender:
         l_eyelid = 0.0 if l_closed >= 0.95 else _clamp(0.75 * (1.0 - l_closed) + 0.25 * _clamp(l_wide))
         r_eyelid = 0.0 if r_closed >= 0.95 else _clamp(0.75 * (1.0 - r_closed) + 0.25 * _clamp(r_wide))
 
-        # Direção do olhar (-1.0 a +1.0)
-        eye_left_x = _clamp(l_look_in - l_look_out, -1.0, 1.0)
-        eye_right_x = _clamp(r_look_out - r_look_in, -1.0, 1.0)
-        eye_left_y = _clamp(l_look_up - l_look_down, -1.0, 1.0)
-        eye_right_y = _clamp(r_look_up - r_look_down, -1.0, 1.0)
+        # Direção independente do olhar (-1.0 a +1.0) combinando pupila real (70%) + blendshapes (30%)
+        bs_left_x = _clamp(l_look_in - l_look_out, -1.0, 1.0)
+        bs_right_x = _clamp(r_look_out - r_look_in, -1.0, 1.0)
+        bs_left_y = _clamp(l_look_up - l_look_down, -1.0, 1.0)
+        bs_right_y = _clamp(r_look_up - r_look_down, -1.0, 1.0)
+
+        if l_gaze_real is not None:
+            eye_left_x = _clamp(0.70 * l_gaze_real[0] + 0.30 * bs_left_x, -1.0, 1.0)
+            eye_left_y = _clamp(0.70 * l_gaze_real[1] + 0.30 * bs_left_y, -1.0, 1.0)
+        else:
+            eye_left_x, eye_left_y = bs_left_x, bs_left_y
+
+        if r_gaze_real is not None:
+            eye_right_x = _clamp(0.70 * r_gaze_real[0] + 0.30 * bs_right_x, -1.0, 1.0)
+            eye_right_y = _clamp(0.70 * r_gaze_real[1] + 0.30 * bs_right_y, -1.0, 1.0)
+        else:
+            eye_right_x, eye_right_y = bs_right_x, bs_right_y
 
         cheek_puff = _clamp(g("cheekPuff"))
         brow_inner_up = _clamp(g("browInnerUp"))
@@ -402,11 +418,13 @@ class VRChatOSCSender:
         left_ear: Optional[float] = None,
         right_ear: Optional[float] = None,
         mouth_mar: Optional[float] = None,
+        left_gaze: Optional[Tuple[float, float]] = None,
+        right_gaze: Optional[Tuple[float, float]] = None,
     ) -> int:
         """
         Aplica calibração + suavização e envia:
-        1. Parâmetros VRCFT v2 (olhos 100% independentes + boca/lábios completos).
-        2. Eye Tracking nativo do VRChat (/tracking/eye/...) sem sobrescrever piscada unilateral em avatares FT.
+        1. Parâmetros VRCFT v2 (olhos e pupilas 100% independentes + boca/lábios completos).
+        2. Eye Tracking nativo do VRChat (/tracking/eye/LeftRightPitchYaw independente por olho).
         3. Parâmetros VRCFT v1 e Blink customizados detectados automaticamente no avatar equipado.
         """
         self.refresh_avatar_profile()
@@ -418,6 +436,8 @@ class VRChatOSCSender:
             left_ear=left_ear,
             right_ear=right_ear,
             mouth_mar=mouth_mar,
+            left_gaze=left_gaze,
+            right_gaze=right_gaze,
         )
 
         sent_now = 0

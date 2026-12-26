@@ -78,9 +78,17 @@ MOUTH_POINTS: Tuple[int, ...] = tuple(
     dict.fromkeys(MOUTH_OUTER_CONTOUR + MOUTH_INNER_CONTOUR)
 )
 
+# Índices oficiais das pupilas e íris (MediaPipe Face Landmarker 478 pontos)
+RIGHT_PUPIL_INDEX: int = 468
+LEFT_PUPIL_INDEX: int = 473
+RIGHT_IRIS_RING: Tuple[int, ...] = (469, 470, 471, 472)
+LEFT_IRIS_RING: Tuple[int, ...] = (474, 475, 476, 477)
+
 # Cores (BGR)
 COLOR_EYE_POINT = (0, 255, 0)         # Verde
 COLOR_EYE_CONTOUR = (0, 210, 0)       # Verde suave
+COLOR_PUPIL_POINT = (255, 240, 60)    # Ciano vibrante para pupila
+COLOR_IRIS_RING = (220, 190, 40)      # Ciano suave para anel da íris
 COLOR_MOUTH_POINT = (0, 0, 255)       # Vermelho
 COLOR_MOUTH_CONTOUR = (0, 0, 210)     # Vermelho suave
 COLOR_TEXT = (255, 255, 255)          # Branco
@@ -335,6 +343,51 @@ def compute_eye_aspect_ratio(
         return None
     vert = (_dist(_pt(top1_idx), _pt(bot1_idx)) + _dist(_pt(top2_idx), _pt(bot2_idx))) * 0.5
     return vert / horiz
+
+
+def compute_eye_gaze_from_pupil(
+    face_landmarks: Sequence,
+    outer_idx: int,
+    inner_idx: int,
+    pupil_idx: int,
+    frame_width: int,
+    frame_height: int,
+    mirrored: bool,
+) -> Tuple[float, float] | None:
+    """
+    Calcula a direção independente do olhar (gaze_x, gaze_y) em [-1.0, +1.0]
+    diretamente pela posição física da pupila dentro dos cantos do olho.
+    """
+    total = len(face_landmarks)
+    if not (0 <= outer_idx < total and 0 <= inner_idx < total and 0 <= pupil_idx < total):
+        return None
+
+    p_out = face_landmarks[outer_idx]
+    p_in = face_landmarks[inner_idx]
+    p_pup = face_landmarks[pupil_idx]
+
+    x1, y1 = p_out.x * frame_width, p_out.y * frame_height
+    x2, y2 = p_in.x * frame_width, p_in.y * frame_height
+    px, py = p_pup.x * frame_width, p_pup.y * frame_height
+
+    eye_w = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+    if eye_w < 4.0:
+        return None
+
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+
+    # Normaliza deslocamento horizontal/vertical da pupila relativo à largura do olho
+    raw_x = (px - cx) / (eye_w * 0.24)
+    raw_y = -(py - cy) / (eye_w * 0.14)
+
+    # No frame não espelhado, olhar para a direita real move a pupila para a esquerda da imagem
+    if not mirrored:
+        raw_x = -raw_x
+
+    gaze_x = max(-1.0, min(1.0, float(raw_x)))
+    gaze_y = max(-1.0, min(1.0, float(raw_y)))
+    return (gaze_x, gaze_y)
 
 
 def compute_mouth_aspect_ratio(
@@ -748,6 +801,12 @@ def run_app(
                         left_ear = compute_eye_aspect_ratio(
                             face_lms, 362, 263, 386, 374, 385, 380, frame_w, frame_h
                         )
+                        right_pupil_gaze = compute_eye_gaze_from_pupil(
+                            face_lms, 33, 133, RIGHT_PUPIL_INDEX, frame_w, frame_h, mirrored=mirror
+                        )
+                        left_pupil_gaze = compute_eye_gaze_from_pupil(
+                            face_lms, 362, 263, LEFT_PUPIL_INDEX, frame_w, frame_h, mirrored=mirror
+                        )
                         mouth_mar = compute_mouth_aspect_ratio(face_lms, frame_w, frame_h)
                         osc_sender.send_blendshapes(
                             result.face_blendshapes[0],
@@ -755,6 +814,8 @@ def run_app(
                             left_ear=left_ear,
                             right_ear=right_ear,
                             mouth_mar=mouth_mar,
+                            left_gaze=left_pupil_gaze,
+                            right_gaze=right_pupil_gaze,
                         )
 
                     if show_contours:
@@ -788,6 +849,20 @@ def run_app(
                         draw_points(frame, right_eye_pts, COLOR_EYE_POINT, radius=point_radius)
                         draw_points(frame, left_eye_pts, COLOR_EYE_POINT, radius=point_radius)
                         draw_points(frame, mouth_pts, COLOR_MOUTH_POINT, radius=point_radius)
+
+                        # Desenha pontos das pupilas (468 e 473) e anel da íris de forma independente
+                        for pupil_idx, iris_ring in (
+                            (RIGHT_PUPIL_INDEX, RIGHT_IRIS_RING),
+                            (LEFT_PUPIL_INDEX, LEFT_IRIS_RING),
+                        ):
+                            pupil_pt = landmarks_to_pixels(face_lms, (pupil_idx,), frame_w, frame_h)
+                            iris_pts = landmarks_to_pixels(face_lms, iris_ring, frame_w, frame_h)
+                            if iris_pts:
+                                draw_points(frame, iris_pts, COLOR_IRIS_RING, radius=max(1, point_radius - 1))
+                            if pupil_pt:
+                                px, py = pupil_pt[0]
+                                cv2.circle(frame, (px, py), point_radius + 2, COLOR_IRIS_RING, 1, cv2.LINE_AA)
+                                cv2.circle(frame, (px, py), point_radius, COLOR_PUPIL_POINT, -1, cv2.LINE_AA)
 
             # Cálculo de FPS real em tempo real
             frame_end = time.perf_counter()
