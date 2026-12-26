@@ -50,7 +50,9 @@ if exist "dist\FaceTracker-Windows.zip" del /f /q "dist\FaceTracker-Windows.zip"
     --onedir ^
     --windowed ^
     --name FaceTracker ^
+    --icon "assets\icon.ico" ^
     --add-data "models\face_landmarker.task;models" ^
+    --add-data "assets;assets" ^
     --collect-all mediapipe ^
     main.py
 

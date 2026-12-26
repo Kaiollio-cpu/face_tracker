@@ -1,6 +1,6 @@
 """Informações de versão e repositório GitHub do FaceTracker."""
 
 APP_NAME = "FaceTracker"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO = "Kaiollio-cpu/face_tracker"
 PORTABLE_ASSET_NAME = "FaceTracker-Windows.zip"

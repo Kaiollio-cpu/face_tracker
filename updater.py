@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
+from sounds import play_sound
 from version import APP_NAME, APP_VERSION, GITHUB_REPO, PORTABLE_ASSET_NAME
 
 GITHUB_LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -452,6 +453,8 @@ def start_update_check_async(
         release = check_latest_release()
         if release is None:
             return
+
+        play_sound("update")
 
         short_notes = release.notes[:320] + ("..." if len(release.notes) > 320 else "")
         notes_block = f"\n\nNovidades:\n{short_notes}" if short_notes else ""

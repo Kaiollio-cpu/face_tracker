@@ -37,7 +37,9 @@ jobs:
       - name: Build portable Windows executable
         run: |
           pyinstaller --noconfirm --clean --onedir --windowed --name FaceTracker `
+            --icon "assets\icon.ico" `
             --add-data "models\face_landmarker.task;models" `
+            --add-data "assets;assets" `
             --collect-all mediapipe `
             main.py
           New-Item -ItemType Directory -Force -Path "dist\FaceTracker\captures" | Out-Null
@@ -49,4 +51,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/FaceTracker-Windows.zip
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false

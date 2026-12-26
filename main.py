@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import math
 import os
 import sys
 import threading
@@ -23,10 +24,15 @@ import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
-from launcher import show_launcher
+from launcher import resolve_asset_path, show_launcher
+from sounds import play_sound, set_sounds_enabled
 from updater import launch_gui_updater, start_update_check_async
 from version import APP_VERSION
 from vrc_osc import VRChatOSCSender
+
+# Referência global de tempo para manter timestamps monotônicos ao reutilizar o FaceLandmarker
+_PROCESS_START_TIME = time.perf_counter()
+_LAST_TIMESTAMP_MS = -1
 
 # Caminhos do projeto (compatível com execução via Python e executável portátil PyInstaller)
 if getattr(sys, "frozen", False):
@@ -439,6 +445,31 @@ def draw_points(
         cv2.circle(frame, (px, py), radius, color, -1, lineType=cv2.LINE_AA)
 
 
+def _apply_opencv_window_icon(window_name: str) -> None:
+    """Aplica o ícone minimalista assets/icon.ico na janela do OpenCV no Windows."""
+    if sys.platform != "win32":
+        return
+    icon_path = resolve_asset_path("assets/icon.ico")
+    if icon_path is None:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, window_name)
+        if not hwnd:
+            return
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        hicon_small = user32.LoadImageW(0, str(icon_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        hicon_big = user32.LoadImageW(0, str(icon_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, 0, hicon_small)
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, 1, hicon_big)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _draw_rounded_rect(
     image: np.ndarray,
     pt1: Tuple[int, int],
@@ -475,13 +506,21 @@ def draw_hud(
     osc_enabled: bool,
     osc_target: str,
     avatar_name: str,
+    anim_time: float = 0.0,
     toast_message: str | None = None,
+    toast_alpha: float = 1.0,
+    flash_alpha: float = 0.0,
 ) -> None:
-    """Desenha um HUD minimalista com pílulas translúcidas e informações essenciais."""
+    """Desenha um HUD minimalista com pílulas translúcidas e animações sutis."""
     h, w = frame.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
 
-    # Pílula superior esquerda (status + FPS + OSC/Avatar)
+    # Flash suave ao tirar captura de tela (tecla S)
+    if flash_alpha > 0.01:
+        white_layer = np.full_like(frame, 255)
+        cv2.addWeighted(white_layer, min(0.45, flash_alpha), frame, 1.0 - min(0.45, flash_alpha), 0, frame)
+
+    # Pílula superior esquerda (status pulsante + FPS + OSC/Avatar)
     status_color = (129, 185, 16) if face_detected else (0, 200, 255)  # Esmeralda / Âmbar (BGR)
     status_label = "Ativo" if face_detected else "Procurando rosto..."
     short_avatar = avatar_name if len(avatar_name) <= 22 else (avatar_name[:19] + "...")
@@ -490,20 +529,24 @@ def draw_hud(
 
     (w1, _), _ = cv2.getTextSize(line1, font, 0.50, 1)
     (w2, _), _ = cv2.getTextSize(line2, font, 0.44, 1)
-    pill_w = max(w1, w2) + 46
+    pill_w = max(w1, w2) + 48
     pill_h = 58
-    _draw_rounded_rect(frame, (16, 16), (16 + pill_w, 16 + pill_h), (18, 20, 26), radius=12, alpha=0.62)
+    _draw_rounded_rect(frame, (16, 16), (16 + pill_w, 16 + pill_h), (15, 17, 22), radius=12, alpha=0.62)
 
-    # Indicador circular de status
-    cv2.circle(frame, (34, 45), 5, status_color, -1, cv2.LINE_AA)
-    cv2.putText(frame, line1, (48, 39), font, 0.50, (243, 244, 246), 1, cv2.LINE_AA)
-    cv2.putText(frame, line2, (48, 60), font, 0.44, (175, 182, 195), 1, cv2.LINE_AA)
+    # Animação de pulso suave no indicador de status
+    pulse = (math.sin(anim_time * 4.5) + 1.0) * 0.5
+    ring_r = int(round(6 + pulse * 4))
+    cv2.circle(frame, (34, 45), ring_r, status_color, 1, cv2.LINE_AA)
+    cv2.circle(frame, (34, 45), 4, status_color, -1, cv2.LINE_AA)
+
+    cv2.putText(frame, line1, (50, 39), font, 0.50, (243, 244, 246), 1, cv2.LINE_AA)
+    cv2.putText(frame, line2, (50, 60), font, 0.44, (175, 182, 195), 1, cv2.LINE_AA)
 
     # Contagem discreta no canto superior direito apenas quando rastreando
     if face_detected:
         pts_text = f"Olhos {left_eye_count}+{right_eye_count} · Boca {mouth_count}"
         (pw, _), _ = cv2.getTextSize(pts_text, font, 0.44, 1)
-        _draw_rounded_rect(frame, (w - pw - 40, 16), (w - 16, 48), (18, 20, 26), radius=10, alpha=0.55)
+        _draw_rounded_rect(frame, (w - pw - 40, 16), (w - 16, 48), (15, 17, 22), radius=10, alpha=0.55)
         cv2.putText(frame, pts_text, (w - pw - 28, 37), font, 0.44, (200, 208, 218), 1, cv2.LINE_AA)
 
     # Aviso central discreto quando não houver rosto visível
@@ -512,15 +555,22 @@ def draw_hud(
         (mw, _), _ = cv2.getTextSize(msg, font, 0.65, 1)
         cx = (w - mw) // 2
         cy = h // 2
-        _draw_rounded_rect(frame, (cx - 20, cy - 26), (cx + mw + 20, cy + 12), (18, 20, 26), radius=12, alpha=0.62)
+        _draw_rounded_rect(frame, (cx - 20, cy - 26), (cx + mw + 20, cy + 12), (15, 17, 22), radius=12, alpha=0.62)
         cv2.putText(frame, msg, (cx, cy), font, 0.65, (243, 244, 246), 1, cv2.LINE_AA)
 
-    # Mensagem temporária (ex.: captura salva / OSC alternado)
-    if toast_message:
+    # Mensagem temporária com fade-out suave
+    if toast_message and toast_alpha > 0.05:
         (tw, _), _ = cv2.getTextSize(toast_message, font, 0.50, 1)
         tx = (w - tw) // 2
         ty = h - 68
-        _draw_rounded_rect(frame, (tx - 16, ty - 22), (tx + tw + 16, ty + 10), (18, 20, 26), radius=10, alpha=0.72)
+        _draw_rounded_rect(
+            frame,
+            (tx - 16, ty - 22),
+            (tx + tw + 16, ty + 10),
+            (15, 17, 22),
+            radius=10,
+            alpha=0.72 * toast_alpha,
+        )
         cv2.putText(frame, toast_message, (tx, ty), font, 0.50, (129, 230, 160), 1, cv2.LINE_AA)
 
     # Pílula flutuante minimalista no rodapé
@@ -528,7 +578,7 @@ def draw_hud(
     (fw, _), _ = cv2.getTextSize(footer_text, font, 0.45, 1)
     fx = max(16, (w - fw) // 2)
     fy = h - 22
-    _draw_rounded_rect(frame, (fx - 18, fy - 20), (fx + fw + 18, fy + 10), (18, 20, 26), radius=10, alpha=0.58)
+    _draw_rounded_rect(frame, (fx - 18, fy - 20), (fx + fw + 18, fy + 10), (15, 17, 22), radius=10, alpha=0.58)
     cv2.putText(frame, footer_text, (fx, fy), font, 0.45, (205, 210, 220), 1, cv2.LINE_AA)
 
 
@@ -557,7 +607,11 @@ def run_app(
     check_updates: bool = True,
     initial_mirror: bool = True,
     external_stop_event: threading.Event | None = None,
+    shared_landmarker: mp_vision.FaceLandmarker | None = None,
+    shared_delegate_name: str | None = None,
+    shared_osc_sender: VRChatOSCSender | None = None,
 ) -> int:
+    global _LAST_TIMESTAMP_MS
     ensure_directories()
 
     update_stop_event = external_stop_event or threading.Event()
@@ -570,27 +624,33 @@ def run_app(
     if check_updates and validate_seconds is None and external_stop_event is None:
         start_update_check_async(BASE_DIR, _on_update_restart)
 
-    try:
-        model_path = ensure_model()
-    except RuntimeError as exc:
-        _show_error_popup_if_gui(str(exc), headless)
-        return 1
+    owns_landmarker = shared_landmarker is None
+    if shared_landmarker is not None:
+        landmarker = shared_landmarker
+        delegate_name = shared_delegate_name or "CPU (XNNPACK)"
+    else:
+        try:
+            model_path = ensure_model()
+        except RuntimeError as exc:
+            _show_error_popup_if_gui(str(exc), headless)
+            return 1
 
-    try:
-        landmarker, delegate_name = create_face_landmarker(model_path, prefer_gpu=prefer_gpu)
-    except RuntimeError as exc:
-        _show_error_popup_if_gui(str(exc), headless)
-        return 1
+        try:
+            landmarker, delegate_name = create_face_landmarker(model_path, prefer_gpu=prefer_gpu)
+        except RuntimeError as exc:
+            _show_error_popup_if_gui(str(exc), headless)
+            return 1
 
     cap: cv2.VideoCapture | None = None
     try:
         cap, active_camera_idx = open_webcam(camera_index)
     except RuntimeError as exc:
-        landmarker.close()
+        if owns_landmarker:
+            landmarker.close()
         _show_error_popup_if_gui(str(exc), headless)
         return 1
 
-    osc_sender = VRChatOSCSender(ip=osc_ip, port=osc_port)
+    osc_sender = shared_osc_sender or VRChatOSCSender(ip=osc_ip, port=osc_port)
     osc_target = f"{osc_ip}:{osc_port}"
 
     actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -605,6 +665,7 @@ def run_app(
     if not headless:
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WINDOW_NAME, INITIAL_WIDTH, INITIAL_HEIGHT)
+        _apply_opencv_window_icon(WINDOW_NAME)
 
     mirror = initial_mirror
     show_landmarks = True
@@ -613,13 +674,15 @@ def run_app(
     fps_smoothed = 0.0
     prev_time = time.perf_counter()
     start_time = prev_time
-    last_timestamp_ms = -1
     frame_count = 0
     detected_frames = 0
     consecutive_read_failures = 0
 
+    was_detected = False
+    last_detect_sound_time = 0.0
     toast_message: str | None = None
     toast_until = 0.0
+    flash_until = 0.0
 
     try:
         while not update_stop_event.is_set():
@@ -653,10 +716,10 @@ def run_app(
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
             now = time.perf_counter()
-            timestamp_ms = int((now - start_time) * 1000)
-            if timestamp_ms <= last_timestamp_ms:
-                timestamp_ms = last_timestamp_ms + 1
-            last_timestamp_ms = timestamp_ms
+            timestamp_ms = int((now - _PROCESS_START_TIME) * 1000)
+            if timestamp_ms <= _LAST_TIMESTAMP_MS:
+                timestamp_ms = _LAST_TIMESTAMP_MS + 1
+            _LAST_TIMESTAMP_MS = timestamp_ms
 
             result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
@@ -736,7 +799,17 @@ def run_app(
 
             frame_count += 1
 
+            if face_detected and not was_detected and (frame_end - last_detect_sound_time) >= 4.0:
+                if not headless:
+                    play_sound("detected")
+                last_detect_sound_time = frame_end
+            was_detected = face_detected
+
             active_toast = toast_message if frame_end < toast_until else None
+            toast_rem = max(0.0, toast_until - frame_end)
+            toast_alpha = min(1.0, toast_rem / 0.45) if active_toast else 0.0
+            flash_alpha = max(0.0, (flash_until - frame_end) / 0.14) if frame_end < flash_until else 0.0
+
             draw_hud(
                 frame=frame,
                 face_detected=face_detected,
@@ -750,7 +823,10 @@ def run_app(
                 osc_enabled=osc_enabled,
                 osc_target=osc_target,
                 avatar_name=osc_sender.active_avatar_name,
+                anim_time=frame_end - start_time,
                 toast_message=active_toast,
+                toast_alpha=toast_alpha,
+                flash_alpha=flash_alpha,
             )
 
             if not headless:
@@ -758,25 +834,39 @@ def run_app(
                 key = cv2.waitKey(1) & 0xFF
 
                 if key in (27, ord("q"), ord("Q")):
+                    play_sound("back")
                     break
                 elif key in (ord("m"), ord("M")):
                     mirror = not mirror
+                    play_sound("click")
+                    toast_message = f"Espelho: {'ON' if mirror else 'OFF'}"
+                    toast_until = time.perf_counter() + 1.4
                 elif key in (ord("l"), ord("L")):
                     show_landmarks = not show_landmarks
+                    play_sound("click")
+                    toast_message = f"Pontos: {'ON' if show_landmarks else 'OFF'}"
+                    toast_until = time.perf_counter() + 1.4
                 elif key in (ord("c"), ord("C")):
                     show_contours = not show_contours
+                    play_sound("click")
+                    toast_message = f"Contornos: {'ON' if show_contours else 'OFF'}"
+                    toast_until = time.perf_counter() + 1.4
                 elif key in (ord("o"), ord("O")):
                     osc_enabled = not osc_enabled
-                    toast_message = f"VRChat OSC: {'ATIVADO' if osc_enabled else 'DESATIVADO'}"
-                    toast_until = time.perf_counter() + 2.0
+                    play_sound("click")
+                    toast_message = f"VRChat OSC: {'ON' if osc_enabled else 'OFF'}"
+                    toast_until = time.perf_counter() + 1.8
                 elif key in (ord("s"), ord("S")):
                     saved_path = save_capture(frame)
+                    play_sound("shutter")
+                    flash_until = time.perf_counter() + 0.14
                     toast_message = f"Captura salva: {saved_path.name}"
-                    toast_until = time.perf_counter() + 2.5
+                    toast_until = time.perf_counter() + 2.2
                     print(f"[INFO] Captura salva em: {saved_path}")
 
                 # Encerra se o usuário fechou a janela no botão X
                 if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                    play_sound("back")
                     break
 
             if validate_seconds is not None and (frame_end - start_time) >= validate_seconds:
@@ -798,7 +888,8 @@ def run_app(
     finally:
         if cap is not None:
             cap.release()
-        landmarker.close()
+        if owns_landmarker:
+            landmarker.close()
         if not headless:
             cv2.destroyAllWindows()
 
@@ -897,36 +988,61 @@ def main() -> int:
 
     last_mirror = True
     last_osc = not args.no_osc
+    last_sounds = True
+    last_camera: int | None = None
 
-    while not app_stop_event.is_set():
-        cfg = show_launcher(
-            initial_mirror=last_mirror,
-            initial_osc=last_osc,
-            stop_event=app_stop_event,
-        )
-        if cfg is None or app_stop_event.is_set():
-            break
+    # Pré-carrega o FaceLandmarker e OSC uma única vez para trocas de janela instantâneas
+    shared_landmarker: mp_vision.FaceLandmarker | None = None
+    shared_delegate_name: str | None = None
+    shared_osc_sender = VRChatOSCSender(ip=args.osc_ip, port=args.osc_port)
 
-        last_mirror = cfg.mirror
-        last_osc = cfg.osc_enabled
+    try:
+        model_path = ensure_model()
+        shared_landmarker, shared_delegate_name = create_face_landmarker(model_path, prefer_gpu=args.gpu)
+    except RuntimeError:
+        shared_landmarker = None
 
-        exit_code = run_app(
-            camera_index=cfg.camera_index,
-            validate_seconds=None,
-            headless=False,
-            prefer_gpu=args.gpu,
-            osc_enabled=cfg.osc_enabled,
-            osc_ip=args.osc_ip,
-            osc_port=args.osc_port,
-            check_updates=False,
-            initial_mirror=cfg.mirror,
-            external_stop_event=app_stop_event,
-        )
-        if exit_code == 42 or app_stop_event.is_set():
-            break
-        if exit_code != 0:
-            # Permite ao usuário escolher outra câmera no menu se a selecionada falhar
-            continue
+    try:
+        while not app_stop_event.is_set():
+            cfg = show_launcher(
+                initial_mirror=last_mirror,
+                initial_osc=last_osc,
+                initial_sounds=last_sounds,
+                initial_camera=last_camera,
+                stop_event=app_stop_event,
+            )
+            if cfg is None or app_stop_event.is_set():
+                break
+
+            last_mirror = cfg.mirror
+            last_osc = cfg.osc_enabled
+            last_sounds = cfg.sounds_enabled
+            last_camera = cfg.camera_index
+            set_sounds_enabled(cfg.sounds_enabled)
+
+            exit_code = run_app(
+                camera_index=cfg.camera_index,
+                validate_seconds=None,
+                headless=False,
+                prefer_gpu=args.gpu,
+                osc_enabled=cfg.osc_enabled,
+                osc_ip=args.osc_ip,
+                osc_port=args.osc_port,
+                check_updates=False,
+                initial_mirror=cfg.mirror,
+                external_stop_event=app_stop_event,
+                shared_landmarker=shared_landmarker,
+                shared_delegate_name=shared_delegate_name,
+                shared_osc_sender=shared_osc_sender,
+            )
+            if exit_code == 42 or app_stop_event.is_set():
+                break
+            if exit_code != 0:
+                # Permite ao usuário escolher outra câmera no menu se a selecionada falhar
+                continue
+    finally:
+        if shared_landmarker is not None:
+            shared_landmarker.close()
 
     if pending_updater_script:
         launch_gui_updater(pending_updater_script[0])
