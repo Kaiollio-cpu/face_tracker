@@ -1,16 +1,12 @@
-## FaceTracker v1.0.3 — Trocas Instantâneas, Logo Minimalista, Animações e Sons
+## FaceTracker v1.0.4 — Correção do Download de Atualização e Substituição Limpa
 
-### Novidades desta atualização
+### O que foi corrigido e melhorado
 
-- **Troca de janelas muito mais rápida e eficiente:**
-  - Cache automático da lista de câmeras com detecção assíncrona em segundo plano (voltar para o menu agora é instantâneo).
-  - Reutilização em memória do detector **MediaPipe Face Landmarker** e do cliente **VRChat OSC** entre sessões — alternar entre o menu e a câmera não recarrega o modelo do disco.
-- **Nova logo e ícone minimalista do aplicativo (`assets/icon.ico`):**
-  - Ícone personalizado representando rastreamento facial (cantoneiras minimalistas + olhos esmeralda + arco dos lábios) aplicado no executável `FaceTracker.exe`, no menu inicial e na janela da câmera.
-- **Design renovado e animações visuais:**
-  - Menu inicial redesenhado com logo animada pulsante, **fade-in suave** ao abrir e **toggle switches animados** para Espelhar vídeo, VRChat OSC e Sons da interface.
-  - HUD da câmera com anel pulsante no indicador de status, **fade-out suave** nos avisos de atalho e **efeito flash** ao salvar capturas (`S`).
-- **Efeitos sonoros leves e opcionais (`sounds.py`):**
-  - Sons sintetizados em memória (sem travar a câmera) ao iniciar o rastreamento, alternar opções, detectar o rosto, tirar captura de tela, voltar ao menu e receber aviso de atualização — com opção para ligar/desligar direto no menu.
-- **Atualizador gráfico automático:**
-  - Fecha o FaceTracker imediatamente ao aceitar a atualização e exibe barra de progresso, MB baixados, velocidade (MB/s) e etapas até reiniciar na nova versão preservando `captures/`.
+- **Correção do bug que impedia o download da nova versão no executável portátil (`FaceTracker.exe`):**
+  - Corrigido o lançamento do processo do atualizador no modo sem console (`--windowed`), evitando falha silenciosa de handle no Windows ao iniciar o atualizador.
+- **Nova barra de progresso de download assíncrona (`WebClient.DownloadFileAsync`):**
+  - A janela do atualizador agora baixa o `FaceTracker-Windows.zip` em segundo plano sem travar a interface, exibindo barra de progresso fluida (`0%` a `100%`), MB baixados / total e velocidade em MB/s em tempo real.
+- **Remoção automática de arquivos antigos pelos novos (`robocopy /MIR`):**
+  - Ao extrair a nova versão, todos os arquivos antigos/obsoletos da versão anterior são removidos e substituídos de forma limpa pelos novos arquivos da atualização, preservando integralmente sua pasta `captures/`.
+- **Encerramento garantido antes da troca:**
+  - Garante que o `FaceTracker.exe` antigo encerre completamente antes de substituir os arquivos e reabre automaticamente a nova versão ao concluir.

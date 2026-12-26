@@ -5,9 +5,10 @@ Sistema de verificação e atualização automática do FaceTracker via GitHub R
 - Ao clicar em Sim:
   1. Gera um atualizador gráfico independente (WinForms escuro minimalista) em %TEMP%.
   2. Encerra o FaceTracker imediatamente (liberando câmera e arquivos).
-  3. O atualizador gráfico exibe barra de progresso, MB baixados / total, velocidade (MB/s),
-     etapa atual (encerrando, baixando, extraindo, substituindo arquivos preservando captures/)
-     e reinicia automaticamente o novo FaceTracker.exe ao concluir.
+  3. O atualizador baixa o .zip de forma assíncrona (WebClient.DownloadFileAsync) com
+     barra de progresso fluida, MB baixados / total e velocidade (MB/s).
+  4. Extrai e usa robocopy /MIR para REMOVER arquivos antigos/obsoletos e substituir
+     pelos novos (preservando captures/), reiniciando automaticamente o novo FaceTracker.exe.
 """
 
 from __future__ import annotations
@@ -149,11 +150,28 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def create_gui_updater_script(release: ReleaseInfo, app_dir: Path) -> Path:
+def _find_icon_path(app_dir: Path) -> str:
+    candidates = [
+        app_dir / "_internal" / "assets" / "icon.ico",
+        app_dir / "assets" / "icon.ico",
+        Path(__file__).resolve().parent / "assets" / "icon.ico",
+    ]
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return ""
+
+
+def create_gui_updater_script(
+    release: ReleaseInfo,
+    app_dir: Path,
+    target_pid: Optional[int] = None,
+    relaunch_after: bool = True,
+) -> Path:
     """
     Gera um atualizador gráfico standalone (WinForms escuro minimalista) em %TEMP%.
-    Ele espera o processo atual encerrar, baixa o .zip mostrando progresso/velocidade/etapas,
-    extrai, substitui os arquivos antigos pelos novos (preservando captures/) e reinicia o app.
+    - Usa WebClient.DownloadFileAsync para barra de progresso real sem travar a janela.
+    - Usa robocopy /MIR /XD captures .venv .git para remover arquivos antigos e instalar os novos.
     """
     if not release.download_url:
         raise RuntimeError("A release do GitHub não contém um arquivo .zip portátil.")
@@ -161,14 +179,20 @@ def create_gui_updater_script(release: ReleaseInfo, app_dir: Path) -> Path:
     staging_root = Path(tempfile.mkdtemp(prefix=f"{APP_NAME}_updater_{release.version}_"))
     exe_name = Path(sys.executable).name if getattr(sys, "frozen", False) else f"{APP_NAME}.exe"
     relaunch_exe = app_dir / exe_name
-    pid = os.getpid()
+    pid = os.getpid() if target_pid is None else int(target_pid)
+    icon_str = _find_icon_path(app_dir)
 
     ps1_path = staging_root / "updater_gui.ps1"
     ps1_content = f"""$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+
+try {{
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+}} catch {{
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+}}
 
 $AppName = {_ps_quote(APP_NAME)}
 $OldVersion = {_ps_quote("v" + APP_VERSION)}
@@ -179,24 +203,32 @@ $AssetName = {_ps_quote(release.asset_name or PORTABLE_ASSET_NAME)}
 $ExpectedSize = {int(release.asset_size)}
 $AppDir = {_ps_quote(str(app_dir))}
 $RelaunchExe = {_ps_quote(str(relaunch_exe))}
+$RelaunchAfter = ${str(bool(relaunch_after)).lower()}
 $StagingRoot = {_ps_quote(str(staging_root))}
-$TargetPid = {int(pid)}
+$IconPath = {_ps_quote(icon_str)}
+$TargetPid = {pid}
 $ZipPath = Join-Path $StagingRoot $AssetName
 $ExtractDir = Join-Path $StagingRoot 'extracted'
+$LogPath = Join-Path $StagingRoot 'updater.log'
+
+function Write-Log([string]$msg) {{
+    try {{
+        Add-Content -Path $LogPath -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + $msg)
+    }} catch {{}}
+}}
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$bg = [System.Drawing.Color]::FromArgb(15, 17, 21)
-$cardBg = [System.Drawing.Color]::FromArgb(22, 25, 32)
-$borderColor = [System.Drawing.Color]::FromArgb(36, 41, 53)
+$bg = [System.Drawing.Color]::FromArgb(13, 15, 20)
+$cardBg = [System.Drawing.Color]::FromArgb(21, 25, 34)
 $textColor = [System.Drawing.Color]::FromArgb(243, 244, 246)
-$mutedColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
+$mutedColor = [System.Drawing.Color]::FromArgb(142, 152, 168)
 $accentColor = [System.Drawing.Color]::FromArgb(16, 185, 129)
-$errorColor = [System.Drawing.Color]::FromArgb(239, 68, 68)
+$errorColor = [System.Drawing.Color]::FromArgb(244, 63, 94)
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "$AppName - Atualizando para $NewVersion"
-$form.Size = New-Object System.Drawing.Size(500, 295)
+$form.Size = New-Object System.Drawing.Size(510, 305)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -204,6 +236,10 @@ $form.MinimizeBox = $true
 $form.BackColor = $bg
 $form.ForeColor = $textColor
 $form.TopMost = $true
+
+if ($IconPath -and (Test-Path $IconPath)) {{
+    try {{ $form.Icon = New-Object System.Drawing.Icon($IconPath) }} catch {{}}
+}}
 
 $titleLbl = New-Object System.Windows.Forms.Label
 $titleLbl.Text = "ATUALIZADOR $AppName"
@@ -217,14 +253,14 @@ $verLbl = New-Object System.Windows.Forms.Label
 $verLbl.Text = "$OldVersion  ->  $NewVersion"
 $verLbl.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)
 $verLbl.ForeColor = $accentColor
-$verLbl.Location = New-Object System.Drawing.Point(340, 23)
-$verLbl.Size = New-Object System.Drawing.Size(130, 22)
+$verLbl.Location = New-Object System.Drawing.Point(336, 23)
+$verLbl.Size = New-Object System.Drawing.Size(134, 22)
 $verLbl.TextAlign = 'MiddleRight'
 $form.Controls.Add($verLbl)
 
 $card = New-Object System.Windows.Forms.Panel
 $card.Location = New-Object System.Drawing.Point(24, 58)
-$card.Size = New-Object System.Drawing.Size(436, 152)
+$card.Size = New-Object System.Drawing.Size(446, 158)
 $card.BackColor = $cardBg
 $card.BorderStyle = 'FixedSingle'
 $form.Controls.Add($card)
@@ -234,12 +270,12 @@ $stepLbl.Text = "Etapa 1/4: Encerrando $AppName..."
 $stepLbl.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)
 $stepLbl.ForeColor = $textColor
 $stepLbl.Location = New-Object System.Drawing.Point(16, 14)
-$stepLbl.Size = New-Object System.Drawing.Size(404, 22)
+$stepLbl.Size = New-Object System.Drawing.Size(412, 22)
 $card.Controls.Add($stepLbl)
 
 $progressBar = New-Object System.Windows.Forms.ProgressBar
 $progressBar.Location = New-Object System.Drawing.Point(16, 44)
-$progressBar.Size = New-Object System.Drawing.Size(404, 18)
+$progressBar.Size = New-Object System.Drawing.Size(412, 20)
 $progressBar.Minimum = 0
 $progressBar.Maximum = 100
 $progressBar.Value = 0
@@ -250,23 +286,23 @@ $statsLbl = New-Object System.Windows.Forms.Label
 $statsLbl.Text = "Preparando download de $AssetName..."
 $statsLbl.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $statsLbl.ForeColor = $mutedColor
-$statsLbl.Location = New-Object System.Drawing.Point(16, 70)
-$statsLbl.Size = New-Object System.Drawing.Size(404, 20)
+$statsLbl.Location = New-Object System.Drawing.Point(16, 72)
+$statsLbl.Size = New-Object System.Drawing.Size(412, 20)
 $card.Controls.Add($statsLbl)
 
 $infoLbl = New-Object System.Windows.Forms.Label
-$infoLbl.Text = "Origem: github.com/$Repo`nDestino: $AppDir`nSuas capturas em captures/ serao preservadas."
+$infoLbl.Text = "Origem: github.com/$Repo`nDestino: $AppDir`nArquivos antigos serao removidos e substituidos (captures/ preservada)."
 $infoLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8)
 $infoLbl.ForeColor = $mutedColor
-$infoLbl.Location = New-Object System.Drawing.Point(16, 96)
-$infoLbl.Size = New-Object System.Drawing.Size(404, 48)
+$infoLbl.Location = New-Object System.Drawing.Point(16, 98)
+$infoLbl.Size = New-Object System.Drawing.Size(412, 48)
 $card.Controls.Add($infoLbl)
 
 $closeBtn = New-Object System.Windows.Forms.Button
 $closeBtn.Text = 'Fechar'
 $closeBtn.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 9)
 $closeBtn.Size = New-Object System.Drawing.Size(110, 32)
-$closeBtn.Location = New-Object System.Drawing.Point(350, 218)
+$closeBtn.Location = New-Object System.Drawing.Point(360, 224)
 $closeBtn.BackColor = $cardBg
 $closeBtn.ForeColor = $textColor
 $closeBtn.FlatStyle = 'Flat'
@@ -278,8 +314,8 @@ $footerLbl = New-Object System.Windows.Forms.Label
 $footerLbl.Text = 'Nao feche esta janela durante a atualizacao.'
 $footerLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
 $footerLbl.ForeColor = $mutedColor
-$footerLbl.Location = New-Object System.Drawing.Point(24, 224)
-$footerLbl.Size = New-Object System.Drawing.Size(320, 20)
+$footerLbl.Location = New-Object System.Drawing.Point(24, 230)
+$footerLbl.Size = New-Object System.Drawing.Size(330, 20)
 $form.Controls.Add($footerLbl)
 
 function Pump-UI {{
@@ -290,122 +326,158 @@ function Set-UiState([string]$step, [string]$stats, [int]$pct) {{
     $stepLbl.Text = $step
     $statsLbl.Text = $stats
     if ($pct -ge 0 -and $pct -le 100) {{
-        $progressBar.Style = 'Continuous'
         $progressBar.Value = $pct
     }}
     Pump-UI
 }}
 
-$script:hasStarted = $false
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 120
-$timer.Add_Tick({{
-    if ($script:hasStarted) {{ return }}
-    $script:hasStarted = $true
-    $timer.Stop()
+function Show-UpdateError([string]$errMsg) {{
+    Write-Log "ERRO: $errMsg"
+    $stepLbl.Text = 'Falha durante a atualizacao'
+    $stepLbl.ForeColor = $errorColor
+    $statsLbl.Text = $errMsg
+    $footerLbl.Text = 'Log salvo em: ' + $LogPath
+    $closeBtn.Visible = $true
+    Pump-UI
+}}
 
+$script:wc = $null
+$script:sw = $null
+$script:lastTick = [long]0
+
+function Apply-ExtractedUpdate {{
     try {{
-        # 1) Aguarda o FaceTracker fechar completamente
-        Set-UiState "Etapa 1/4: Encerrando $AppName..." "Aguardando liberacao dos arquivos..." 2
-        $waited = 0
-        while ($waited -lt 20) {{
-            $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
-            if (-not $proc) {{ break }}
-            Start-Sleep -Milliseconds 300
-            $waited++
-            Pump-UI
-        }}
-        Start-Sleep -Milliseconds 400
-
-        # 2) Download com barra de progresso real (MB baixados, total e MB/s)
-        Set-UiState "Etapa 2/4: Baixando $AssetName..." "Conectando ao GitHub Releases..." 5
-        $req = [System.Net.HttpWebRequest]::Create($DownloadUrl)
-        $req.UserAgent = "{USER_AGENT}"
-        $req.AllowAutoRedirect = $true
-        $req.Timeout = 30000
-        $req.ReadWriteTimeout = 60000
-
-        $resp = $req.GetResponse()
-        $totalBytes = $resp.ContentLength
-        if ($totalBytes -le 0 -and $ExpectedSize -gt 0) {{
-            $totalBytes = $ExpectedSize
+        if (-not (Test-Path $ZipPath) -or (Get-Item $ZipPath).Length -lt 1024) {{
+            throw "Arquivo baixado invalido ou incompleto."
         }}
 
-        $inStream = $resp.GetResponseStream()
-        $outStream = [System.IO.File]::Create($ZipPath)
-        $buffer = New-Object byte[] 65536
-        $downloaded = [long]0
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $lastUiTick = [long]0
-
-        try {{
-            while (($read = $inStream.Read($buffer, 0, $buffer.Length)) -gt 0) {{
-                $outStream.Write($buffer, 0, $read)
-                $downloaded += $read
-
-                if (($sw.ElapsedMilliseconds - $lastUiTick) -ge 100) {{
-                    $lastUiTick = $sw.ElapsedMilliseconds
-                    $dlMB = [math]::Round($downloaded / 1MB, 1)
-                    $elapsedSec = [math]::Max(0.1, $sw.Elapsed.TotalSeconds)
-                    $speedMB = [math]::Round(($downloaded / 1MB) / $elapsedSec, 2)
-
-                    if ($totalBytes -gt 0) {{
-                        $totMB = [math]::Round($totalBytes / 1MB, 1)
-                        $pct = [int][math]::Min(80, 5 + (($downloaded * 75.0) / $totalBytes))
-                        $realPct = [int][math]::Min(100, ($downloaded * 100.0) / $totalBytes)
-                        Set-UiState "Etapa 2/4: Baixando $AssetName..." "$dlMB MB / $totMB MB ($realPct%)  -  $speedMB MB/s" $pct
-                    }} else {{
-                        Set-UiState "Etapa 2/4: Baixando $AssetName..." "$dlMB MB baixados  -  $speedMB MB/s" 45
-                    }}
-                }}
-            }}
-        }} finally {{
-            $outStream.Close()
-            $inStream.Close()
-            $resp.Close()
-        }}
-
-        # 3) Extracao do pacote
+        # 3) Extracao
         Set-UiState "Etapa 3/4: Extraindo arquivos da versao $NewVersion..." "Descompactando $AssetName..." 84
+        Write-Log "Extraindo $ZipPath..."
         if (Test-Path $ExtractDir) {{ Remove-Item $ExtractDir -Recurse -Force }}
         [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $ExtractDir)
         Pump-UI
 
-        $entries = Get-ChildItem -Path $ExtractDir
+        $entries = @(Get-ChildItem -Path $ExtractDir)
         if ($entries.Count -eq 1 -and $entries[0].PSIsContainer) {{
             $sourceRoot = $entries[0].FullName
         }} else {{
             $sourceRoot = $ExtractDir
         }}
 
-        # 4) Substituicao dos arquivos antigos pelos novos (preservando captures/)
-        Set-UiState "Etapa 4/4: Substituindo arquivos antigos..." "Copiando novos arquivos para $AppDir..." 92
-        $roboArgs = @($sourceRoot, $AppDir, '/E', '/IS', '/IT', '/R:5', '/W:1', '/XD', 'captures', '.venv', '.git')
+        # 4) Remove arquivos antigos/obsoletos e substitui pelos novos (/MIR preservando captures/)
+        Set-UiState "Etapa 4/4: Removendo arquivos antigos e instalando novos..." "Atualizando $AppDir..." 92
+        Write-Log "Substituindo arquivos com robocopy /MIR de $sourceRoot para $AppDir"
+        if (-not (Test-Path $AppDir)) {{ New-Item -ItemType Directory -Force -Path $AppDir | Out-Null }}
+
+        $roboArgs = @($sourceRoot, $AppDir, '/MIR', '/R:5', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/XD', 'captures', '.venv', '.git')
         $robo = Start-Process -FilePath 'robocopy.exe' -ArgumentList $roboArgs -NoNewWindow -PassThru -Wait
         if ($robo.ExitCode -ge 8) {{
             throw "Robocopy falhou com codigo $($robo.ExitCode)."
         }}
 
-        Set-UiState "Atualizacao concluida ($NewVersion)!" "Reiniciando $AppName..." 100
-        $footerLbl.Text = 'Tudo pronto! Abrindo a nova versao...'
+        Set-UiState "Atualizacao concluida ($NewVersion)!" "Arquivos antigos removidos e nova versao instalada." 100
+        $footerLbl.Text = 'Tudo pronto! Reiniciando ' + $AppName + '...'
         $footerLbl.ForeColor = $accentColor
+        Write-Log "Atualizacao concluida com sucesso!"
         Pump-UI
         Start-Sleep -Milliseconds 900
 
-        if (Test-Path $RelaunchExe) {{
+        if ($RelaunchAfter -and (Test-Path $RelaunchExe)) {{
             Start-Process -FilePath $RelaunchExe -WorkingDirectory $AppDir
         }}
 
-        # Limpeza do diretorio temporario em segundo plano apos fechar esta janela
         Start-Process -FilePath 'cmd.exe' -ArgumentList "/c timeout /t 2 /nobreak >nul & rmdir /s /q `"$StagingRoot`"" -WindowStyle Hidden
         $form.Close()
     }} catch {{
-        $stepLbl.Text = 'Falha durante a atualizacao'
-        $stepLbl.ForeColor = $errorColor
-        $statsLbl.Text = $_.Exception.Message
-        $footerLbl.Text = 'Voce pode tentar novamente ou baixar direto no GitHub.'
-        $closeBtn.Visible = $true
-        Pump-UI
+        Show-UpdateError $_.Exception.Message
+    }}
+}}
+
+$script:hasStarted = $false
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 100
+$timer.Add_Tick({{
+    if ($script:hasStarted) {{ return }}
+    $script:hasStarted = $true
+    $timer.Stop()
+
+    try {{
+        Write-Log "Iniciando atualizacao $OldVersion -> $NewVersion | URL=$DownloadUrl"
+
+        # 1) Aguarda o processo antigo encerrar (e garante fechamento apos 5s)
+        Set-UiState "Etapa 1/4: Encerrando $AppName..." "Aguardando liberacao dos arquivos antigos..." 2
+        if ($TargetPid -gt 0) {{
+            $waited = 0
+            while ($waited -lt 16) {{
+                $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+                if (-not $proc) {{ break }}
+                Start-Sleep -Milliseconds 300
+                $waited++
+                Pump-UI
+            }}
+            $stillAlive = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+            if ($stillAlive) {{
+                try {{ Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue }} catch {{}}
+                Start-Sleep -Milliseconds 500
+            }}
+        }}
+
+        # 2) Download assincrono com barra de progresso real
+        Set-UiState "Etapa 2/4: Baixando $AssetName..." "Conectando ao GitHub Releases..." 5
+        $script:sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $script:lastTick = [long]0
+        $script:wc = New-Object System.Net.WebClient
+        $script:wc.Headers.Add('User-Agent', "{USER_AGENT}")
+
+        $script:wc.add_DownloadProgressChanged({{
+            param($sender, $e)
+            if (($script:sw.ElapsedMilliseconds - $script:lastTick) -lt 80 -and $e.ProgressPercentage -lt 100) {{ return }}
+            $script:lastTick = $script:sw.ElapsedMilliseconds
+            $dlBytes = [long]$e.BytesReceived
+            $totBytes = [long]$e.TotalBytesToReceive
+            if ($totBytes -le 0 -and $ExpectedSize -gt 0) {{ $totBytes = $ExpectedSize }}
+
+            $dlMB = [math]::Round($dlBytes / 1MB, 1)
+            $elapsed = [math]::Max(0.1, $script:sw.Elapsed.TotalSeconds)
+            $speedMB = [math]::Round(($dlBytes / 1MB) / $elapsed, 2)
+
+            if ($totBytes -gt 0) {{
+                $totMB = [math]::Round($totBytes / 1MB, 1)
+                $realPct = [int][math]::Min(100, ($dlBytes * 100.0) / $totBytes)
+                $barPct = [int][math]::Min(80, 5 + ($realPct * 0.75))
+                $stepLbl.Text = "Etapa 2/4: Baixando $AssetName ($realPct%)..."
+                $statsLbl.Text = "$dlMB MB / $totMB MB  -  $speedMB MB/s"
+                $progressBar.Value = $barPct
+            }} else {{
+                $stepLbl.Text = "Etapa 2/4: Baixando $AssetName..."
+                $statsLbl.Text = "$dlMB MB baixados  -  $speedMB MB/s"
+                $progressBar.Value = 45
+            }}
+        }})
+
+        $script:wc.add_DownloadFileCompleted({{
+            param($sender, $e)
+            try {{
+                if ($e.Cancelled) {{
+                    Show-UpdateError 'Download cancelado.'
+                    return
+                }}
+                if ($null -ne $e.Error) {{
+                    Show-UpdateError $e.Error.Message
+                    return
+                }}
+                $script:wc.Dispose()
+                Apply-ExtractedUpdate
+            }} catch {{
+                Show-UpdateError $_.Exception.Message
+            }}
+        }})
+
+        $uri = New-Object System.Uri($DownloadUrl)
+        $script:wc.DownloadFileAsync($uri, $ZipPath)
+    }} catch {{
+        Show-UpdateError $_.Exception.Message
     }}
 }})
 
@@ -417,10 +489,16 @@ $form.Add_Shown({{ $timer.Start() }})
 
 
 def launch_gui_updater(ps1_path: Path) -> None:
-    """Inicia a janela do atualizador desacoplada do processo atual."""
+    """
+    Inicia a janela do atualizador de forma segura tanto em Python quanto em
+    executável PyInstaller --windowed (onde stdin/stdout/stderr são None).
+    """
     creation_flags = 0
     if sys.platform == "win32":
-        creation_flags = subprocess.DETACHED_PROCESS | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        creation_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
     subprocess.Popen(
         [
             "powershell.exe",
@@ -433,6 +511,9 @@ def launch_gui_updater(ps1_path: Path) -> None:
             "-File",
             str(ps1_path),
         ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=creation_flags,
         close_fds=True,
     )
@@ -444,9 +525,9 @@ def start_update_check_async(
 ) -> threading.Thread:
     """
     Executa a verificação de atualização em background.
-    Se o usuário confirmar a atualização portátil, prepara imediatamente o script GUI
-    em %TEMP% e chama on_restart_requested(ps1_path) para fechar o FaceTracker na hora
-    e abrir a janela de download/substituição.
+    Se o usuário confirmar a atualização portátil, prepara o atualizador gráfico
+    em %TEMP% e chama on_restart_requested(ps1_path) para fechar o FaceTracker
+    imediatamente e iniciar o download com barra de progresso.
     """
 
     def _worker() -> None:
@@ -455,7 +536,6 @@ def start_update_check_async(
             return
 
         play_sound("update")
-
         short_notes = release.notes[:320] + ("..." if len(release.notes) > 320 else "")
         notes_block = f"\n\nNovidades:\n{short_notes}" if short_notes else ""
         size_mb = f" ({release.asset_size / (1024 * 1024):.1f} MB)" if release.asset_size > 0 else ""
@@ -468,7 +548,7 @@ def start_update_check_async(
                 f"Nova versão: {release.tag_name}{size_mb}"
                 f"{notes_block}\n\n"
                 "Ao clicar em Sim, o FaceTracker será fechado e o atualizador abrirá\n"
-                "para baixar e substituir os arquivos automaticamente."
+                "com barra de progresso para baixar e substituir os arquivos antigos."
             )
             if not _ask_yes_no_windows(f"Atualização disponível - {APP_NAME}", prompt):
                 return
