@@ -317,7 +317,7 @@ def show_launcher(
         text="Rastreamento facial & VRChat OSC",
         bg=BG,
         fg=MUTED,
-        font=("Segoe UI", 8.5),
+        font=("Segoe UI", 9),
     ).pack(anchor="w")
 
     tk.Label(
@@ -325,7 +325,7 @@ def show_launcher(
         text=f"v{APP_VERSION}",
         bg=CARD,
         fg=ACCENT,
-        font=("Segoe UI Semibold", 8.5),
+        font=("Segoe UI Semibold", 9),
         padx=9,
         pady=3,
     ).pack(side="right", anchor="center")
@@ -374,7 +374,7 @@ def show_launcher(
         values=[label for label, _ in cam_options],
         state="readonly",
         style="Minimal.TCombobox",
-        font=("Segoe UI", 9.5),
+        font=("Segoe UI", 10),
     )
     combo.pack(fill="x", pady=(0, 14))
 
@@ -410,7 +410,7 @@ def show_launcher(
         activeforeground=TEXT,
         bd=0,
         cursor="hand2",
-        font=("Segoe UI", 8.5),
+        font=("Segoe UI", 9),
     )
     refresh_btn.pack(side="right")
 
@@ -421,7 +421,7 @@ def show_launcher(
     def _add_switch_row(label_text: str, initial: bool, on_change: Optional[Callable[[bool], None]] = None) -> MinimalSwitch:
         row = tk.Frame(card, bg=CARD)
         row.pack(fill="x", pady=4)
-        tk.Label(row, text=label_text, bg=CARD, fg=TEXT, font=("Segoe UI", 9.5)).pack(side="left")
+        tk.Label(row, text=label_text, bg=CARD, fg=TEXT, font=("Segoe UI", 10)).pack(side="left")
         sw = MinimalSwitch(row, initial=initial, on_change=on_change, bg_color=CARD)
         sw.pack(side="right")
         return sw
@@ -463,7 +463,7 @@ def show_launcher(
         bd=0,
         pady=11,
         cursor="hand2",
-        font=("Segoe UI Semibold", 10.5),
+        font=("Segoe UI Semibold", 10),
     )
     start_btn.pack(fill="x", pady=(18, 8))
 

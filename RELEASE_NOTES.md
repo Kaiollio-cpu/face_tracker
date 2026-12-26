@@ -1,12 +1,10 @@
-## FaceTracker v1.0.4 — Correção do Download de Atualização e Substituição Limpa
+## FaceTracker v1.0.5 — Correção de Inicialização do Menu
 
-### O que foi corrigido e melhorado
+### O que foi corrigido
 
-- **Correção do bug que impedia o download da nova versão no executável portátil (`FaceTracker.exe`):**
-  - Corrigido o lançamento do processo do atualizador no modo sem console (`--windowed`), evitando falha silenciosa de handle no Windows ao iniciar o atualizador.
-- **Nova barra de progresso de download assíncrona (`WebClient.DownloadFileAsync`):**
-  - A janela do atualizador agora baixa o `FaceTracker-Windows.zip` em segundo plano sem travar a interface, exibindo barra de progresso fluida (`0%` a `100%`), MB baixados / total e velocidade em MB/s em tempo real.
-- **Remoção automática de arquivos antigos pelos novos (`robocopy /MIR`):**
-  - Ao extrair a nova versão, todos os arquivos antigos/obsoletos da versão anterior são removidos e substituídos de forma limpa pelos novos arquivos da atualização, preservando integralmente sua pasta `captures/`.
-- **Encerramento garantido antes da troca:**
-  - Garante que o `FaceTracker.exe` antigo encerre completamente antes de substituir os arquivos e reabre automaticamente a nova versão ao concluir.
+- **Corrigido erro `TclError: expected integer but got "8.5"` ao abrir o aplicativo:**
+  - Todos os tamanhos de fonte do menu inicial (`launcher.py`) foram convertidos para inteiros compatíveis com o Tkinter do Windows/Python 3.11+.
+- Inclui todas as melhorias anteriores:
+  - Menu minimalista com logo animada, switches modernos, ícone próprio e sons leves.
+  - Trocas instantâneas entre o menu e a câmera (cache de câmera e reutilização do MediaPipe).
+  - Atualizador gráfico com barra de progresso real (`WebClient.DownloadFileAsync`) e remoção automática de arquivos antigos (`robocopy /MIR`) preservando `captures/`.
