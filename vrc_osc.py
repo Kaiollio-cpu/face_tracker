@@ -1,10 +1,12 @@
 """
-Ponte OSC (Open Sound Control) adaptativa para VRChat.
-- Calibração precisa 0.0 -> 1.0 para fechamento dos olhos (Blendshapes + EAR).
-- Envio nativo de Eye Tracking do VRChat (/tracking/eye/EyesClosedAmount e LeftRightPitchYaw),
-  compatível com praticamente qualquer avatar humanoide do VRChat.
-- Detecção automática do avatar equipado via pasta OSC do VRChat para adaptar
-  parâmetros VRCFT v2 (Unified Expressions), VRCFT v1 e parâmetros de Blink customizados.
+Ponte OSC (Open Sound Control) instantânea e universal para TODOS os avatares do VRChat.
+- Envio instantâneo (smoothing=0.0 + OSC Bundle atômico por frame) sem atraso.
+- Detecção em tempo real de troca de avatar via /avatar/change (porta 9001) + fallback por pasta OSC.
+- Adaptação universal automática para qualquer avatar equipado:
+  1. VRCFT v2 / Unified Expressions (Float e Binário 1/2/4/8/Negative)
+  2. VRCFT v1 (SRanipal legado)
+  3. Parâmetros ARKit diretos e parâmetros customizados (Blink, Wink, MouthOpen, Smile, VRCFaceBlend)
+  4. Eye Tracking OSC nativo do VRChat (/tracking/eye/LeftRightPitchYaw e EyesClosedAmount)
 """
 
 from __future__ import annotations
@@ -12,10 +14,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from pythonosc.dispatcher import Dispatcher
+from pythonosc.osc_bundle_builder import IMMEDIATELY, OscBundleBuilder
+from pythonosc.osc_message_builder import OscMessageBuilder
+from pythonosc.osc_server import ThreadingOSCUDPServer
 from pythonosc.udp_client import SimpleUDPClient
 
 
@@ -30,19 +37,43 @@ def _remap(value: float, in_min: float, in_max: float) -> float:
 
 
 class AvatarOSCProfile:
-    """Parâmetros OSC detectados automaticamente para o avatar equipado no VRChat."""
+    """Parâmetros OSC detectados automaticamente para qualquer avatar equipado no VRChat."""
 
-    def __init__(self, avatar_name: str = "Padrão VRChat") -> None:
+    def __init__(self, avatar_name: str = "Padrão VRChat", avatar_id: str = "") -> None:
         self.avatar_name = avatar_name
+        self.avatar_id = avatar_id
         self.input_params: Dict[str, str] = {}  # address -> type ("Float", "Bool", "Int")
-        self.custom_blink_params: List[Tuple[str, str]] = []
+        self.custom_bindings: List[Tuple[str, str, str]] = []  # (address, type, canonical_key)
         self.has_ft_v2: bool = False
         self.has_ft_v1: bool = False
 
     @classmethod
     def from_json_file(cls, json_path: Path) -> "AvatarOSCProfile":
         data = json.loads(json_path.read_text(encoding="utf-8-sig"))
-        profile = cls(avatar_name=str(data.get("name") or json_path.stem))
+        profile = cls(
+            avatar_name=str(data.get("name") or json_path.stem),
+            avatar_id=str(data.get("id") or json_path.stem),
+        )
+
+        # Padrões universais para parâmetros customizados fora de /FT/v2/
+        custom_patterns: List[Tuple[str, str]] = [
+            (r"^(blink|eye_?close[d]?|eyes_?close[d]?|close_?eyes?)$", "EyesClosedAvg"),
+            (r"^(blink_?left|left_?blink|wink_?left|left_?wink|eye_?close_?left|left_?eye_?close[d]?|eye_?blink_?left)$", "EyeClosedLeft"),
+            (r"^(blink_?right|right_?blink|wink_?right|right_?wink|eye_?close_?right|right_?eye_?close[d]?|eye_?blink_?right)$", "EyeClosedRight"),
+            (r"^(mouth_?open|jaw_?open|open_?mouth)$", "JawOpen"),
+            (r"^(smile|mouth_?smile)$", "SmileAvg"),
+            (r"^(smile_?left|mouth_?smile_?left)$", "MouthSmileLeft"),
+            (r"^(smile_?right|mouth_?smile_?right)$", "MouthSmileRight"),
+            (r"^(frown|mouth_?frown)$", "FrownAvg"),
+            (r"^(vrcfaceblendv)$", "FaceBlendV"),
+            (r"^(vrcfaceblendh)$", "FaceBlendH"),
+        ]
+
+        ignore_tokens = (
+            "driver", "multiplier", "double", "active", "toggle",
+            "lock", "disable", "enable", "override", "poke", "touch",
+            "collider", "slider", "swap", "piercing", "lash",
+        )
 
         for param in data.get("parameters", []):
             inp = param.get("input")
@@ -56,71 +87,142 @@ class AvatarOSCProfile:
 
             if "/FT/v2/" in addr:
                 profile.has_ft_v2 = True
+                continue
+
             if addr in (
                 "/avatar/parameters/LeftEyeLid",
                 "/avatar/parameters/RightEyeLid",
                 "/avatar/parameters/LeftEyeLidExpandedSqueeze",
                 "/avatar/parameters/RightEyeLidExpandedSqueeze",
                 "/avatar/parameters/EyesClosedAmount",
+                "/avatar/parameters/MouthApeShape",
             ):
                 profile.has_ft_v1 = True
+                continue
 
-            # Detecta parâmetros simples de piscar/fechar olhos em avatares comuns
-            # (ignora drivers internos, multiplicadores, overrides e toggles de configuração)
             lower_addr = addr.lower()
-            name_tail = lower_addr.rsplit("/", 1)[-1]
-            is_driver_or_cfg = any(
-                bad in lower_addr
-                for bad in ("driver", "multiplier", "double", "active", "toggle", "lock", "disable", "enable", "override")
-            )
-            if not is_driver_or_cfg and re.fullmatch(
-                r"(blink|eye_?close[d]?|eyes_?close[d]?|close_?eyes?)", name_tail
-            ):
-                if ptype in ("Bool", "Float"):
-                    profile.custom_blink_params.append((addr, ptype))
+            if any(bad in lower_addr for bad in ignore_tokens):
+                continue
+
+            tail = lower_addr.rsplit("/", 1)[-1]
+            if ptype in ("Bool", "Float"):
+                for pattern, canonical_key in custom_patterns:
+                    if re.fullmatch(pattern, tail):
+                        profile.custom_bindings.append((addr, ptype, canonical_key))
+                        break
 
         return profile
 
 
 class VRChatOSCSender:
-    """Converte blendshapes + geometria dos olhos e envia via OSC adaptado ao avatar do VRChat."""
+    """
+    Transmissor OSC instantâneo (zero-lag) e adaptativo universal para o VRChat.
+    Envia um único OSC Bundle atômico por frame e detecta troca de avatar em tempo real.
+    """
 
     def __init__(
         self,
         ip: str = "127.0.0.1",
         port: int = 9000,
-        smoothing: float = 0.30,
-        eye_smoothing: float = 0.12,
-        change_threshold: float = 0.008,
+        listen_port: int = 9001,
+        smoothing: float = 0.0,
+        eye_smoothing: float = 0.0,
+        change_threshold: float = 0.003,
+        enable_avatar_listener: bool = True,
     ) -> None:
         self.ip = ip
         self.port = port
-        self.smoothing = _clamp(smoothing, 0.0, 0.90)
+        self.smoothing = _clamp(smoothing, 0.0, 0.85)
         self.eye_smoothing = _clamp(eye_smoothing, 0.0, 0.70)
         self.change_threshold = max(0.0, change_threshold)
         self.client = SimpleUDPClient(ip, port)
 
+        self._lock = threading.Lock()
         self._smoothed: Dict[str, float] = {}
         self._last_sent: Dict[str, float] = {}
         self._last_bool_sent: Dict[str, bool] = {}
         self.packets_sent = 0
 
-        # Auto-detecção do avatar equipado no VRChat (lendo a pasta OSC do Windows)
         self._osc_root = Path(os.environ.get("USERPROFILE", "")) / "AppData" / "LocalLow" / "VRChat" / "VRChat" / "OSC"
         self._last_avatar_scan = 0.0
         self._last_avatar_file: Optional[Path] = None
         self._last_avatar_mtime: float = 0.0
         self.profile = AvatarOSCProfile()
+        self._osc_server: Optional[ThreadingOSCUDPServer] = None
+
         self.refresh_avatar_profile(force=True)
+        if enable_avatar_listener:
+            self._start_avatar_change_listener(ip, listen_port)
 
     @property
     def active_avatar_name(self) -> str:
-        return self.profile.avatar_name
+        with self._lock:
+            return self.profile.avatar_name
+
+    def close(self) -> None:
+        if self._osc_server is not None:
+            try:
+                self._osc_server.shutdown()
+                self._osc_server.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._osc_server = None
+
+    def _start_avatar_change_listener(self, ip: str, listen_port: int) -> None:
+        """Escuta /avatar/change do VRChat na porta 9001 para adaptar no milissegundo da troca."""
+        dispatcher = Dispatcher()
+        dispatcher.map("/avatar/change", self._on_avatar_change_osc)
+        try:
+            server = ThreadingOSCUDPServer((ip, listen_port), dispatcher)
+            self._osc_server = server
+            threading.Thread(target=server.serve_forever, name="VRCAvatarListener", daemon=True).start()
+        except OSError:
+            # Porta 9001 ocupada por outro app (ex.: VRCFT): usa fallback automático por arquivo
+            self._osc_server = None
+
+    def _on_avatar_change_osc(self, _address: str, *args: object) -> None:
+        if not args:
+            return
+        avatar_id = str(args[0]).strip()
+        if not avatar_id:
+            return
+        self.load_avatar_by_id(avatar_id)
+
+    def load_avatar_by_id(self, avatar_id: str) -> bool:
+        """Carrega imediatamente o perfil OSC de um avatar específico pelo seu ID (avtr_...)."""
+        if not self._osc_root.exists():
+            return False
+        try:
+            for json_file in self._osc_root.glob(f"*/Avatars/{avatar_id}.json"):
+                self._apply_profile_file(json_file)
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _apply_profile_file(self, json_file: Path) -> None:
+        try:
+            new_profile = AvatarOSCProfile.from_json_file(json_file)
+            mtime = json_file.stat().st_mtime
+            with self._lock:
+                self.profile = new_profile
+                self._last_avatar_file = json_file
+                self._last_avatar_mtime = mtime
+                self._last_sent.clear()
+                self._last_bool_sent.clear()
+            print(
+                f"[OSC] Avatar adaptado: '{new_profile.avatar_name}' | "
+                f"FT v2: {'SIM' if new_profile.has_ft_v2 else 'NÃO'} | "
+                f"FT v1: {'SIM' if new_profile.has_ft_v1 else 'NÃO'} | "
+                f"Custom: {len(new_profile.custom_bindings)}"
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def refresh_avatar_profile(self, force: bool = False) -> None:
-        """Verifica periodicamente o avatar mais recente na pasta OSC do VRChat."""
+        """Fallback rápido de detecção por arquivo caso a porta 9001 esteja ocupada."""
         now = time.perf_counter()
-        if not force and (now - self._last_avatar_scan) < 2.5:
+        if not force and (now - self._last_avatar_scan) < 1.2:
             return
         self._last_avatar_scan = now
 
@@ -142,40 +244,17 @@ class VRChatOSCSender:
             return
 
         if newest_file != self._last_avatar_file or newest_mtime != self._last_avatar_mtime:
-            try:
-                self.profile = AvatarOSCProfile.from_json_file(newest_file)
-                self._last_avatar_file = newest_file
-                self._last_avatar_mtime = newest_mtime
-                self._last_sent.clear()
-                self._last_bool_sent.clear()
-                print(
-                    f"[OSC] Avatar detectado: '{self.profile.avatar_name}' | "
-                    f"FT v2: {'SIM' if self.profile.has_ft_v2 else 'NÃO'} | "
-                    f"FT v1: {'SIM' if self.profile.has_ft_v1 else 'NÃO'} | "
-                    f"Blink custom: {len(self.profile.custom_blink_params)}"
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            self._apply_profile_file(newest_file)
 
     @staticmethod
     def _calibrate_eye_closure(raw_blink: float, ear: Optional[float] = None) -> float:
-        """
-        Calibra fechamento do olho para garantir 0.0 (olho aberto) e 1.0 (olho fechado):
-        - MediaPipe eyeBlink costuma variar de ~0.16 (aberto) até ~0.58 (fechado).
-        - EAR (Eye Aspect Ratio) reforça o fechamento completo quando a pálpebra fecha.
-        """
         blink_cal = _remap(raw_blink, 0.17, 0.56)
-        # Curva suave que deixa piscadas mais firmes sem ruído quando aberto
         blink_cal = _clamp(blink_cal ** 0.85, 0.0, 1.0)
-
         if ear is not None:
-            # EAR típico: aberto ~0.26+, fechado <= 0.14
             ear_closed = _remap(0.24 - ear, 0.0, 0.10)
             combined = max(blink_cal, ear_closed)
         else:
             combined = blink_cal
-
-        # Snap limpo nas extremidades para ficar idêntico (0.0 aberto, 1.0 fechado)
         if combined < 0.06:
             return 0.0
         if combined > 0.88:
@@ -184,10 +263,8 @@ class VRChatOSCSender:
 
     @staticmethod
     def _calibrate_jaw_open(raw_jaw: float, mar: Optional[float] = None) -> float:
-        """Calibra abertura da boca/mandíbula combinando MediaPipe jawOpen + MAR geométrico."""
         jaw_cal = _remap(raw_jaw, 0.03, 0.65)
         if mar is not None:
-            # MAR interno: boca fechada <= 0.04, bem aberta >= 0.45
             mar_cal = _remap(mar, 0.05, 0.48)
             combined = max(jaw_cal, mar_cal)
         else:
@@ -233,7 +310,6 @@ class VRChatOSCSender:
             l_upper_up, r_upper_up = g("mouthUpperUpRight"), g("mouthUpperUpLeft")
             l_cheek_squint, r_cheek_squint = g("cheekSquintRight"), g("cheekSquintLeft")
             l_nose_sneer, r_nose_sneer = g("noseSneerRight"), g("noseSneerLeft")
-            # No frame espelhado, o olho esquerdo real do usuário está nos índices RIGHT_EYE
             l_ear_real, r_ear_real = right_ear, left_ear
             l_gaze_real, r_gaze_real = right_gaze, left_gaze
         else:
@@ -263,15 +339,11 @@ class VRChatOSCSender:
             l_ear_real, r_ear_real = left_ear, right_ear
             l_gaze_real, r_gaze_real = left_gaze, right_gaze
 
-        # Fechamento calibrado 1:1 (0.0 aberto -> 1.0 fechado)
         l_closed = self._calibrate_eye_closure(l_blink_raw, l_ear_real)
         r_closed = self._calibrate_eye_closure(r_blink_raw, r_ear_real)
-        # Padrão Unified Expressions / Jerry's Templates:
-        # EyeLid = 0.0 (fechado), ~0.75 (aberto neutro), 1.0 (bem arregalado)
         l_eyelid = 0.0 if l_closed >= 0.95 else _clamp(0.75 * (1.0 - l_closed) + 0.25 * _clamp(l_wide))
         r_eyelid = 0.0 if r_closed >= 0.95 else _clamp(0.75 * (1.0 - r_closed) + 0.25 * _clamp(r_wide))
 
-        # Direção independente do olhar (-1.0 a +1.0) combinando pupila real (70%) + blendshapes (30%)
         bs_left_x = _clamp(l_look_in - l_look_out, -1.0, 1.0)
         bs_right_x = _clamp(r_look_out - r_look_in, -1.0, 1.0)
         bs_left_y = _clamp(l_look_up - l_look_down, -1.0, 1.0)
@@ -308,7 +380,6 @@ class VRChatOSCSender:
         brow_expr_right = _clamp(((brow_inner_up + r_brow_out_up) * 0.5) - r_brow_down, -1.0, 1.0)
 
         return {
-            # Olhos independentes (VRCFT v2 / Unified Expressions)
             "EyeClosedLeft": l_closed,
             "EyeClosedRight": r_closed,
             "EyeLidLeft": l_eyelid,
@@ -323,7 +394,6 @@ class VRChatOSCSender:
             "EyeRightY": eye_right_y,
             "EyeX": _clamp((eye_left_x + eye_right_x) * 0.5, -1.0, 1.0),
             "EyeY": _clamp((eye_left_y + eye_right_y) * 0.5, -1.0, 1.0),
-            # Sobrancelhas (individuais e combinados UE)
             "BrowDownLeft": _clamp(l_brow_down),
             "BrowDownRight": _clamp(r_brow_down),
             "BrowInnerUp": brow_inner_up,
@@ -331,7 +401,6 @@ class VRChatOSCSender:
             "BrowOuterUpRight": _clamp(r_brow_out_up),
             "BrowExpressionLeft": brow_expr_left,
             "BrowExpressionRight": brow_expr_right,
-            # Boca, lábios e mandíbula (individuais e combinados UE / Jerry's Templates)
             "JawOpen": jaw_open,
             "JawForward": _clamp(g("jawForward")),
             "JawX": _clamp(jaw_right - jaw_left, -1.0, 1.0),
@@ -374,33 +443,39 @@ class VRChatOSCSender:
             "NoseSneerRight": _clamp(r_nose_sneer),
         }
 
-    def _send_float_if_changed(self, address: str, value: float, force: bool = False) -> int:
+    @staticmethod
+    def _build_msg(address: str, *values: object):
+        builder = OscMessageBuilder(address=address)
+        for v in values:
+            builder.add_arg(v)
+        return builder.build()
+
+    def _queue_float(self, bundle: OscBundleBuilder, address: str, value: float, force: bool = False) -> int:
         last = self._last_sent.get(address)
         if force or last is None or abs(value - last) >= self.change_threshold:
-            self.client.send_message(address, float(value))
+            bundle.add_content(self._build_msg(address, float(value)))
             self._last_sent[address] = value
             return 1
         return 0
 
-    def _send_bool_if_changed(self, address: str, value: bool) -> int:
+    def _queue_bool(self, bundle: OscBundleBuilder, address: str, value: bool) -> int:
         last = self._last_bool_sent.get(address)
         if last is None or last != value:
-            self.client.send_message(address, bool(value))
+            bundle.add_content(self._build_msg(address, bool(value)))
             self._last_bool_sent[address] = value
             return 1
         return 0
 
-    def _send_ft_v2_binary_if_present(self, base_addr: str, value: float) -> int:
-        """Se o avatar usar parâmetros binários VRCFT v2 (1/2/4/8/Negative), envia automaticamente."""
+    def _queue_ft_v2_binary(self, bundle: OscBundleBuilder, profile: AvatarOSCProfile, base_addr: str, value: float) -> int:
         sent = 0
-        params = self.profile.input_params
+        params = profile.input_params
         has_neg = f"{base_addr}Negative" in params
         bits = [b for b in (1, 2, 4, 8) if f"{base_addr}{b}" in params]
         if not bits:
             return 0
 
         if has_neg:
-            sent += self._send_bool_if_changed(f"{base_addr}Negative", value < 0.0)
+            sent += self._queue_bool(bundle, f"{base_addr}Negative", value < 0.0)
             mag = _clamp(abs(value), 0.0, 1.0)
         else:
             mag = _clamp(value, 0.0, 1.0)
@@ -408,7 +483,7 @@ class VRChatOSCSender:
         max_int = sum(bits)
         quant = int(round(mag * max_int))
         for b in bits:
-            sent += self._send_bool_if_changed(f"{base_addr}{b}", bool(quant & b))
+            sent += self._queue_bool(bundle, f"{base_addr}{b}", bool(quant & b))
         return sent
 
     def send_blendshapes(
@@ -422,10 +497,8 @@ class VRChatOSCSender:
         right_gaze: Optional[Tuple[float, float]] = None,
     ) -> int:
         """
-        Aplica calibração + suavização e envia:
-        1. Parâmetros VRCFT v2 (olhos e pupilas 100% independentes + boca/lábios completos).
-        2. Eye Tracking nativo do VRChat (/tracking/eye/LeftRightPitchYaw independente por olho).
-        3. Parâmetros VRCFT v1 e Blink customizados detectados automaticamente no avatar equipado.
+        Envia todas as expressões faciais em um único OSC Bundle atômico (instantâneo, zero lag),
+        adaptado automaticamente para o avatar equipado no VRChat.
         """
         self.refresh_avatar_profile()
 
@@ -440,42 +513,39 @@ class VRChatOSCSender:
             right_gaze=right_gaze,
         )
 
+        with self._lock:
+            profile = self.profile
+
+        bundle = OscBundleBuilder(IMMEDIATELY)
         sent_now = 0
+
         for name, raw_val in params.items():
-            # Olhos e mandíbula usam suavização mais rápida para resposta física imediata
-            if name.startswith("Eye"):
-                s = self.eye_smoothing
-            elif name in ("JawOpen", "MouthClosed", "LipPucker", "LipFunnel"):
-                s = 0.18
+            s = self.eye_smoothing if name.startswith("Eye") else self.smoothing
+            if s <= 0.0:
+                val = raw_val
             else:
-                s = self.smoothing
-            alpha = 1.0 - s
-            prev = self._smoothed.get(name)
-            val = raw_val if prev is None else (prev * s + raw_val * alpha)
+                prev = self._smoothed.get(name)
+                val = raw_val if prev is None else (prev * s + raw_val * (1.0 - s))
             self._smoothed[name] = val
 
-            # Envia VRCFT v2 (Float e/ou Binário) adaptado ao avatar equipado
-            if self.profile.has_ft_v2 or not self.profile.input_params:
+            # 1) Adaptação automática VRCFT v2 (Float e/ou Binário)
+            if profile.has_ft_v2 or not profile.input_params:
                 addr = f"/avatar/parameters/FT/v2/{name}"
-                if not self.profile.input_params or addr in self.profile.input_params:
-                    sent_now += self._send_float_if_changed(addr, val)
-                if self.profile.input_params:
-                    sent_now += self._send_ft_v2_binary_if_present(addr, val)
+                if not profile.input_params or addr in profile.input_params:
+                    sent_now += self._queue_float(bundle, addr, val)
+                if profile.input_params:
+                    sent_now += self._queue_ft_v2_binary(bundle, profile, addr, val)
 
-        # Garante olhos 100% independentes em avatares FT:
-        # ativa EyeTrackingActive e desativa EyeSync (se existir no avatar)
-        for addr, ptype in self.profile.input_params.items():
+        # Garante olhos 100% independentes em avatares FT
+        for addr, ptype in profile.input_params.items():
             if ptype != "Bool":
                 continue
             if addr.endswith("EyeTrackingActive"):
-                sent_now += self._send_bool_if_changed(addr, True)
+                sent_now += self._queue_bool(bundle, addr, True)
             elif addr.endswith("/EyeSync"):
-                sent_now += self._send_bool_if_changed(addr, False)
+                sent_now += self._queue_bool(bundle, addr, False)
 
-        # Padrão NATIVO de Eye Tracking do VRChat:
-        # - Em avatares COM Face Tracking (FT v2/v1), enviamos EyesClosedAmount=0.0 para que o
-        #   fechamento nativo (que fecha os dois olhos juntos) NÃO interfira na piscada individual!
-        # - Em avatares SEM Face Tracking, enviamos EyesClosedAmount normalmente.
+        # 2) Eye Tracking OSC NATIVO do VRChat (funciona em QUALQUER avatar humanoide)
         l_closed = self._smoothed.get("EyeClosedLeft", 0.0)
         r_closed = self._smoothed.get("EyeClosedRight", 0.0)
         eyes_closed_avg = _clamp((l_closed + r_closed) * 0.5)
@@ -489,16 +559,21 @@ class VRChatOSCSender:
         right_pitch = -self._smoothed.get("EyeRightY", 0.0) * 30.0
         right_yaw = self._smoothed.get("EyeRightX", 0.0) * 35.0
 
-        self.client.send_message(
-            "/tracking/eye/LeftRightPitchYaw",
-            [float(left_pitch), float(left_yaw), float(right_pitch), float(right_yaw)],
+        bundle.add_content(
+            self._build_msg(
+                "/tracking/eye/LeftRightPitchYaw",
+                float(left_pitch),
+                float(left_yaw),
+                float(right_pitch),
+                float(right_yaw),
+            )
         )
-        native_closed = 0.0 if (self.profile.has_ft_v2 or self.profile.has_ft_v1) else eyes_closed_avg
-        self.client.send_message("/tracking/eye/EyesClosedAmount", float(native_closed))
+        native_closed = 0.0 if (profile.has_ft_v2 or profile.has_ft_v1) else eyes_closed_avg
+        bundle.add_content(self._build_msg("/tracking/eye/EyesClosedAmount", float(native_closed)))
         sent_now += 2
 
-        # 2) Adaptação automática para avatares VRCFT v1 (legado)
-        if self.profile.has_ft_v1:
+        # 3) Adaptação automática VRCFT v1 (legado SRanipal)
+        if profile.has_ft_v1:
             v1_map = {
                 "/avatar/parameters/LeftEyeLid": _clamp(1.0 - l_closed),
                 "/avatar/parameters/RightEyeLid": _clamp(1.0 - r_closed),
@@ -509,17 +584,45 @@ class VRChatOSCSender:
                 "/avatar/parameters/RightEyeX": self._smoothed.get("EyeRightX", 0.0),
                 "/avatar/parameters/EyesY": self._smoothed.get("EyeY", 0.0),
                 "/avatar/parameters/JawOpen": self._smoothed.get("JawOpen", 0.0),
+                "/avatar/parameters/JawX": self._smoothed.get("JawX", 0.0),
+                "/avatar/parameters/MouthApeShape": self._smoothed.get("MouthClosed", 0.0),
+                "/avatar/parameters/MouthSmileLeft": self._smoothed.get("MouthSmileLeft", 0.0),
+                "/avatar/parameters/MouthSmileRight": self._smoothed.get("MouthSmileRight", 0.0),
+                "/avatar/parameters/MouthSadLeft": self._smoothed.get("MouthFrownLeft", 0.0),
+                "/avatar/parameters/MouthSadRight": self._smoothed.get("MouthFrownRight", 0.0),
+                "/avatar/parameters/LipPucker": self._smoothed.get("LipPucker", 0.0),
+                "/avatar/parameters/LipFunnel": self._smoothed.get("LipFunnel", 0.0),
+                "/avatar/parameters/CheekPuffLeft": self._smoothed.get("CheekPuffLeft", 0.0),
+                "/avatar/parameters/CheekPuffRight": self._smoothed.get("CheekPuffRight", 0.0),
             }
             for addr, val in v1_map.items():
-                if addr in self.profile.input_params:
-                    sent_now += self._send_float_if_changed(addr, val)
+                if addr in profile.input_params:
+                    sent_now += self._queue_float(bundle, addr, val)
 
-        # 3) Adaptação automática para parâmetros de Blink customizados do avatar equipado (ex.: Puppy Mayu)
-        for addr, ptype in self.profile.custom_blink_params:
-            if ptype == "Bool":
-                sent_now += self._send_bool_if_changed(addr, eyes_closed_avg >= 0.65)
-            elif ptype == "Float":
-                sent_now += self._send_float_if_changed(addr, eyes_closed_avg)
+        # 4) Adaptação universal para parâmetros customizados (avatares comuns / ARKit / VRCFaceBlend)
+        if profile.custom_bindings:
+            smile_avg = _clamp((self._smoothed.get("MouthSmileLeft", 0.0) + self._smoothed.get("MouthSmileRight", 0.0)) * 0.5)
+            frown_avg = _clamp((self._smoothed.get("MouthFrownLeft", 0.0) + self._smoothed.get("MouthFrownRight", 0.0)) * 0.5)
+            canonical_values = {
+                "EyesClosedAvg": eyes_closed_avg,
+                "EyeClosedLeft": l_closed,
+                "EyeClosedRight": r_closed,
+                "JawOpen": self._smoothed.get("JawOpen", 0.0),
+                "SmileAvg": smile_avg,
+                "MouthSmileLeft": self._smoothed.get("MouthSmileLeft", 0.0),
+                "MouthSmileRight": self._smoothed.get("MouthSmileRight", 0.0),
+                "FrownAvg": frown_avg,
+                "FaceBlendV": _clamp(smile_avg - frown_avg, -1.0, 1.0),
+                "FaceBlendH": self._smoothed.get("MouthX", 0.0),
+            }
+            for addr, ptype, key in profile.custom_bindings:
+                val = canonical_values.get(key, 0.0)
+                if ptype == "Bool":
+                    sent_now += self._queue_bool(bundle, addr, val >= 0.60)
+                elif ptype == "Float":
+                    sent_now += self._queue_float(bundle, addr, val)
 
-        self.packets_sent += sent_now
+        if sent_now > 0:
+            self.client.send(bundle.build())
+            self.packets_sent += sent_now
         return sent_now

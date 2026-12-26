@@ -197,7 +197,8 @@ def _try_open_camera_index(camera_index: int) -> Tuple[cv2.VideoCapture | None, 
             cap.release()
             continue
 
-        # Solicita resolução e taxa de quadros ideais (sem assumir que a câmera suporta 60 FPS)
+        # Solicita resolução, baixa latência (buffer=1) e taxa de quadros ideais
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, INITIAL_WIDTH)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, INITIAL_HEIGHT)
@@ -965,6 +966,8 @@ def run_app(
             cap.release()
         if owns_landmarker:
             landmarker.close()
+        if shared_osc_sender is None:
+            osc_sender.close()
         if not headless:
             cv2.destroyAllWindows()
 
@@ -1118,6 +1121,7 @@ def main() -> int:
     finally:
         if shared_landmarker is not None:
             shared_landmarker.close()
+        shared_osc_sender.close()
 
     if pending_updater_script:
         launch_gui_updater(pending_updater_script[0])
